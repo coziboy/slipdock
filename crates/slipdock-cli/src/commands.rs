@@ -91,7 +91,7 @@ pub fn load(ctx: &Context, args: LoadArgs, run: &RunOptions) -> Result<i32> {
         extra_args: args.extra,
         dry_run: run.dry_run,
     };
-    let plan = job::plan_load(ctx, options)?;
+    let plan = job::plan_load(ctx, options, &job::timestamp())?;
     ui::print_lines(&plan.summary);
 
     // The guard. A load drops tables, so the user names the database once
@@ -128,7 +128,7 @@ pub fn load(ctx: &Context, args: LoadArgs, run: &RunOptions) -> Result<i32> {
     // From here on a temporary file with a password may exist, so Ctrl-C is
     // caught and handled in `execute` instead of ending the process at once.
     let interrupt = watch_for_interrupt()?;
-    let prepared = plan.prepare(ctx, &job::timestamp())?;
+    let prepared = plan.prepare(ctx)?;
     execute(&prepared, run, &interrupt)
 }
 

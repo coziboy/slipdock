@@ -21,6 +21,7 @@
 mod band_picker;
 mod dump_view;
 mod dumps_view;
+mod flow;
 mod load_view;
 mod log_view;
 mod profiles_view;

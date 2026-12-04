@@ -137,7 +137,7 @@ fn dry_run_dump_shows_the_command(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     let (summary, command) = dump
-        .read_with(&cx, |view, _| view.preview.clone())
+        .read_with(&cx, |view, _| view.flow.preview.clone())
         .unwrap()
         .unwrap();
     let summary = slipdock_core::report::plain(&summary);
@@ -248,7 +248,9 @@ fn unselected_tables_are_left_out(cx: &mut TestAppContext) {
         });
     });
     cx.run_until_parked();
-    let refused = dump.read_with(&cx, |view, _| view.preview.clone()).unwrap();
+    let refused = dump
+        .read_with(&cx, |view, _| view.flow.preview.clone())
+        .unwrap();
     assert_eq!(refused.unwrap_err(), "Select at least one table to dump.");
 
     // One ticked table: the others reach the command as the omit file.
@@ -261,7 +263,7 @@ fn unselected_tables_are_left_out(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(excluded(&cx), ["account_plans", "accounts"]);
     let (_, command) = dump
-        .read_with(&cx, |view, _| view.preview.clone())
+        .read_with(&cx, |view, _| view.flow.preview.clone())
         .unwrap()
         .unwrap();
     assert!(command.contains("--omit-from-file"), "{command}");
@@ -294,7 +296,7 @@ fn dry_run_load_then_a_confirmed_load(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let (_, command) = load
-        .read_with(&cx, |view, _| view.preview.clone())
+        .read_with(&cx, |view, _| view.flow.preview.clone())
         .unwrap()
         .unwrap();
     assert!(command.contains("--drop-table DROP"), "{command}");
@@ -444,11 +446,11 @@ fn copy_command_copies_the_command_on_show(cx: &mut TestAppContext) {
     let commands = [
         (
             Screen::Dump,
-            dump.read_with(&cx, |view, _| view.preview.clone()),
+            dump.read_with(&cx, |view, _| view.flow.preview.clone()),
         ),
         (
             Screen::Load,
-            load.read_with(&cx, |view, _| view.preview.clone()),
+            load.read_with(&cx, |view, _| view.flow.preview.clone()),
         ),
     ];
     for (screen, preview) in commands {
@@ -1003,7 +1005,7 @@ fn a_dump_of_another_profile_can_be_loaded(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let (summary, _) = load
-        .read_with(&cx, |view, _| view.preview.clone())
+        .read_with(&cx, |view, _| view.flow.preview.clone())
         .unwrap()
         .unwrap();
     let summary = slipdock_core::report::plain(&summary);
@@ -1595,7 +1597,7 @@ fn the_arguments_of_a_tool_are_saved_and_used(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     let (_, command) = dump
-        .read_with(&cx, |view, _| view.preview.clone())
+        .read_with(&cx, |view, _| view.flow.preview.clone())
         .unwrap()
         .unwrap();
     assert!(command.contains("--threads 12"), "{command}");

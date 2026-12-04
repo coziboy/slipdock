@@ -12,13 +12,12 @@ use gpui_kit::component::{ActiveTheme, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use slipdock_core::job::{self, DumpOptions};
-use slipdock_core::report::Line;
 use slipdock_core::server::{self, Table};
-use slipdock_core::tools::Tool;
-use slipdock_core::{Error, platform, profile};
+use slipdock_core::{platform, profile};
 
+use crate::flow::{Flow, HasFlow};
 use crate::run_view::RunView;
-use crate::state::{Core, core, log_options, name_the_profile, server_of};
+use crate::state::{Core, LOG_LEVEL, core, server_of};
 use crate::theme;
 use crate::widgets::{self, Tone};
 
@@ -56,12 +55,8 @@ pub struct DumpView {
     listing_tables: bool,
     /// What the last attempt to list databases or tables said.
     list_note: Option<String>,
-    /// The result of "Show command": summary and command, or an error.
-    pub(crate) preview: Option<Result<(Vec<Line>, String), String>>,
-    /// A command is being prepared. Nothing is drawn for it: preparing takes
-    /// a moment too short to read a loader in, so one would only flash. It
-    /// keeps a second click from starting the same thing twice.
-    busy: bool,
+    /// "Show command" and "Start": the command on show, or an error.
+    pub(crate) flow: Flow,
     /// Present while a dump runs and until its report is closed.
     pub(crate) run: Option<Entity<RunView>>,
     /// A subscription ends when it is dropped, so the view keeps it.
@@ -103,8 +98,7 @@ impl DumpView {
             listing_databases: false,
             listing_tables: false,
             list_note: None,
-            preview: None,
-            busy: false,
+            flow: Flow::default(),
             run: None,
             _subscription: subscription,
             _database_subscription: database_subscription,
@@ -152,7 +146,7 @@ impl DumpView {
         self.listed = None;
         self.tables_failed = false;
         self.list_note = None;
-        self.preview = None;
+        self.flow.preview = None;
         self.list_databases(cx);
         // A profile that names a database starts with it, tables listed.
         // Without one the field keeps what it had, as before.
@@ -364,14 +358,13 @@ impl DumpView {
         };
         let out = self.out.read(cx).value().trim().to_string();
         let home = core(cx).home;
-        let (log_level, extra_args) = log_options(dry_run);
         DumpOptions {
             profile: self.profile.clone().unwrap_or_default(),
             database: self.database.read(cx).value().trim().to_string(),
             exclude,
             out: (!out.is_empty()).then(|| platform::expand_tilde(&out, home.as_deref())),
-            log_level,
-            extra_args,
+            log_level: LOG_LEVEL,
+            extra_args: Vec::new(),
             dry_run,
         }
     }
@@ -379,54 +372,32 @@ impl DumpView {
     /// Plans and prepares the dump in the background. A dry run then shows
     /// the command; a real run hands over to a `RunView`.
     pub(crate) fn prepare(&mut self, dry_run: bool, cx: &mut Context<Self>) {
+        // A rule of this screen only: the command line tool has no list to
+        // tick, and names no tables to dump all of them.
         if !self.tables.is_empty()
             && !self.tables_stale(cx)
             && self.tables.iter().all(|(_, selected)| !*selected)
         {
-            self.preview = Some(Err("Select at least one table to dump.".into()));
+            self.flow.preview = Some(Err("Select at least one table to dump.".into()));
             cx.notify();
             return;
         }
-        if self.busy {
-            return;
-        }
-        let mut ctx = core(cx);
-        let mut options = self.options(dry_run, cx);
+        let ctx = core(cx);
+        let options = self.options(dry_run, cx);
         if dry_run {
-            name_the_profile(&mut ctx, Tool::Mydumper, &mut options.extra_args);
-        }
-        self.busy = true;
-        // "Show command" keeps the command that is on show until the new
-        // one takes its place, so the page does not jump.
-        if !dry_run {
-            self.preview = None;
-            cx.notify();
-        }
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let plan = job::plan_dump(&ctx, options, &job::timestamp())?;
-                    let summary = plan.summary.clone();
-                    let prepared = plan.prepare(&ctx)?;
-                    Ok::<_, Error>((summary, prepared))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok((summary, prepared)) if dry_run => {
-                        this.preview = Some(Ok((summary, prepared.invocation.preview())));
-                    }
-                    Ok((summary, prepared)) => {
-                        this.run = Some(cx.new(|cx| RunView::start(prepared, summary, cx)));
-                    }
-                    Err(error) => this.preview = Some(Err(error.to_string())),
-                }
-                cx.notify();
+            Flow::show(self, cx, move || {
+                job::preview_dump(&ctx, options, &job::timestamp())
             });
-        })
-        .detach();
+            return;
+        }
+        let work = move || {
+            let plan = job::plan_dump(&ctx, options, &job::timestamp())?;
+            let summary = plan.summary.clone();
+            Ok((summary, plan.prepare(&ctx)?))
+        };
+        Flow::start(self, cx, work, |this, (summary, prepared), cx| {
+            this.run = Some(cx.new(|cx| RunView::start(prepared, summary, cx)));
+        });
     }
 
     fn render_form(&mut self, cx: &mut Context<Self>) -> Div {
@@ -715,7 +686,7 @@ impl DumpView {
                         .on_click(cx.listener(|this, _, _, cx| this.prepare(true, cx))),
                 ),
         );
-        match &self.preview {
+        match &self.flow.preview {
             Some(Ok((summary, command))) => {
                 page = page.child(widgets::preview(summary, command, cx));
             }
@@ -756,5 +727,11 @@ impl Render for DumpView {
                 });
         }
         self.render_form(cx)
+    }
+}
+
+impl HasFlow for DumpView {
+    fn flow(&mut self) -> &mut Flow {
+        &mut self.flow
     }
 }

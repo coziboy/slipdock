@@ -17,12 +17,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use slipdock_core::dumps::{self, DumpInfo};
 use slipdock_core::job::{self, LoadOptions, LoadPlan};
-use slipdock_core::report::Line;
-use slipdock_core::tools::Tool;
 use slipdock_core::{Error, profile, server};
 
+use crate::flow::{Flow, HasFlow};
 use crate::run_view::RunView;
-use crate::state::{core, log_options, name_the_profile, server_of};
+use crate::state::{LOG_LEVEL, core, server_of};
 use crate::theme;
 use crate::widgets::{self, Tone};
 
@@ -48,11 +47,8 @@ pub struct LoadView {
     /// Why the server of `profile` did not answer. While this is set the
     /// rest of the form is not shown.
     pub(crate) connect_error: Option<String>,
-    pub(crate) preview: Option<Result<(Vec<Line>, String), String>>,
-    /// A command is being prepared. Nothing is drawn for it: preparing takes
-    /// a moment too short to read a loader in, so one would only flash. It
-    /// keeps a second click from starting the same thing twice.
-    busy: bool,
+    /// "Show command" and "Start": the command on show, or an error.
+    pub(crate) flow: Flow,
     /// The typed database name in the confirmation dialog.
     pub(crate) confirm: Entity<InputState>,
     /// The checked plan that waits for the confirmation.
@@ -96,8 +92,7 @@ impl LoadView {
             listing: false,
             dump: None,
             target,
-            preview: None,
-            busy: false,
+            flow: Flow::default(),
             confirm,
             pending: None,
             run: None,
@@ -149,7 +144,7 @@ impl LoadView {
             self.profile = Some(name);
             self.list_databases(cx);
         }
-        self.preview = None;
+        self.flow.preview = None;
         if self.dumps_from().cloned() != from_before {
             self.dump = None;
             self.dumps.clear();
@@ -167,7 +162,7 @@ impl LoadView {
         self.source = (self.profile.as_ref() != Some(&name)).then_some(name);
         self.dump = None;
         self.dumps.clear();
-        self.preview = None;
+        self.flow.preview = None;
         self.list_dumps(cx);
         cx.notify();
     }
@@ -230,11 +225,11 @@ impl LoadView {
                             && !dumps.iter().any(|dump| &dump.path == chosen)
                         {
                             this.dump = None;
-                            this.preview = None;
+                            this.flow.preview = None;
                         }
                         this.dumps = dumps;
                     }
-                    Err(error) => this.preview = Some(Err(error.to_string())),
+                    Err(error) => this.flow.preview = Some(Err(error.to_string())),
                 }
                 cx.notify();
             });
@@ -251,19 +246,18 @@ impl LoadView {
         let source = dump.source_db.clone().unwrap_or_default();
         self.target
             .update(cx, |input, cx| input.set_value(source, window, cx));
-        self.preview = None;
+        self.flow.preview = None;
         cx.notify();
     }
 
     fn options(&self, dry_run: bool, cx: &App) -> LoadOptions {
         let target = self.target.read(cx).value().trim().to_string();
-        let (log_level, extra_args) = log_options(dry_run);
         LoadOptions {
             profile: self.profile.clone().unwrap_or_default(),
             dir: self.dump.clone().unwrap_or_default(),
             target: (!target.is_empty()).then_some(target),
-            log_level,
-            extra_args,
+            log_level: LOG_LEVEL,
+            extra_args: Vec::new(),
             dry_run,
         }
     }
@@ -271,60 +265,24 @@ impl LoadView {
     /// Dry run: plan, prepare and show the command. Nothing is asked,
     /// because nothing is changed.
     pub(crate) fn dry_run(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let mut ctx = core(cx);
-        let mut options = self.options(true, cx);
-        name_the_profile(&mut ctx, Tool::Myloader, &mut options.extra_args);
-        // The command that is on show stays until the new one takes its
-        // place, so the page does not jump.
-        self.busy = true;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let plan = job::plan_load(&ctx, options)?;
-                    let summary = plan.summary.clone();
-                    let prepared = plan.prepare(&ctx, &job::timestamp())?;
-                    Ok::<_, Error>((summary, prepared.invocation.preview()))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                this.preview = Some(result.map_err(|error| error.to_string()));
-                cx.notify();
-            });
-        })
-        .detach();
+        let ctx = core(cx);
+        let options = self.options(true, cx);
+        Flow::show(self, cx, move || {
+            job::preview_load(&ctx, options, &job::timestamp())
+        });
     }
 
     /// Real load, step 1: check everything, then ask.
     pub(crate) fn request_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
         let ctx = core(cx);
         let options = self.options(false, cx);
-        self.busy = true;
-        self.preview = None;
-        cx.notify();
-        // `spawn_in` is `spawn` with the window at hand, needed to open the dialog.
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { job::plan_load(&ctx, options) })
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                match result {
-                    Ok(plan) => this.open_confirmation(plan, window, cx),
-                    Err(error) => this.preview = Some(Err(error.to_string())),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        Flow::start_in(
+            self,
+            window,
+            cx,
+            move || job::plan_load(&ctx, options, &job::timestamp()),
+            |this, plan, window, cx| this.open_confirmation(plan, window, cx),
+        );
     }
 
     /// Real load, step 2: the dialog.
@@ -471,12 +429,16 @@ impl LoadView {
 
     /// Real load, step 3: the name was typed; prepare and run.
     pub(crate) fn start_confirmed(&mut self, cx: &mut Context<Self>) {
+        // Before the plan is taken, so a second click cannot drop it.
+        if self.flow.busy() {
+            return;
+        }
         let Some(plan) = self.pending.take() else {
             return;
         };
         // Checked again here, so the rule does not depend on a button state.
         if !plan.confirms(self.confirm.read(cx).value().as_ref()) {
-            self.preview = Some(Err(
+            self.flow.preview = Some(Err(
                 "The typed name does not match the target database.".into()
             ));
             cx.notify();
@@ -484,24 +446,14 @@ impl LoadView {
         }
         let ctx = core(cx);
         let summary = plan.summary.clone();
-        self.busy = true;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { plan.prepare(&ctx, &job::timestamp()) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok(prepared) => {
-                        this.run = Some(cx.new(|cx| RunView::start(prepared, summary, cx)));
-                    }
-                    Err(error) => this.preview = Some(Err(error.to_string())),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        Flow::start(
+            self,
+            cx,
+            move || plan.prepare(&ctx),
+            |this, prepared, cx| {
+                this.run = Some(cx.new(|cx| RunView::start(prepared, summary, cx)));
+            },
+        );
     }
 
     fn render_form(&mut self, cx: &mut Context<Self>) -> Div {
@@ -633,9 +585,10 @@ impl LoadView {
         }
         page = page.child(list);
         if self.dump.is_none() {
-            return page.when_some(self.preview.clone().and_then(|p| p.err()), |this, error| {
-                this.child(widgets::error_text(error, cx))
-            });
+            return page.when_some(
+                self.flow.preview.clone().and_then(|p| p.err()),
+                |this, error| this.child(widgets::error_text(error, cx)),
+            );
         }
 
         // The databases of the server that is loaded into. A name that is
@@ -649,7 +602,7 @@ impl LoadView {
                 Box::new(cx.listener(move |this, _, window, cx| {
                     this.target
                         .update(cx, |input, cx| input.set_value(name.clone(), window, cx));
-                    this.preview = None;
+                    this.flow.preview = None;
                     cx.notify();
                 }))
             },
@@ -687,7 +640,7 @@ impl LoadView {
                             .on_click(cx.listener(|this, _, _, cx| this.dry_run(cx))),
                     ),
             );
-        match &self.preview {
+        match &self.flow.preview {
             Some(Ok((summary, command))) => {
                 page = page.child(widgets::preview(summary, command, cx));
             }
@@ -727,5 +680,11 @@ impl Render for LoadView {
                 });
         }
         self.render_form(cx)
+    }
+}
+
+impl HasFlow for LoadView {
+    fn flow(&mut self) -> &mut Flow {
+        &mut self.flow
     }
 }

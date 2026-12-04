@@ -1,7 +1,7 @@
 //! A dump or a load from start to finish, as steps both front ends share.
 //!
 //! ```text
-//!   plan_dump / plan_load      check everything, build the summary
+//!   plan_dump / plan_load      check everything, build the summary, take the timestamp
 //!        |                     (the load guard is asked here, by the caller)
 //!   plan.prepare()             write the temporary defaults file, build the command
 //!        |                     (a dry run shows prepared.invocation and stops)
@@ -12,6 +12,9 @@
 //!
 //! Planning and preparing are separate so that nothing secret exists while
 //! the user is still reading the summary or typing the confirmation.
+//!
+//! [`preview_dump`] and [`preview_load`] do the first two steps for a command
+//! that is shown to be pasted into a terminal later ("Show command").
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -405,10 +408,14 @@ pub struct LoadPlan {
     tool_path: Option<String>,
     dir: PathBuf,
     tables: usize,
+    /// The log of the run, named with the timestamp of the plan.
+    log: PathBuf,
     options: LoadOptions,
 }
 
-pub fn plan_load(ctx: &Context, options: LoadOptions) -> Result<LoadPlan> {
+/// Checks a load request. `timestamp` names the log of the run, as it names
+/// the dump folder in [`plan_dump`].
+pub fn plan_load(ctx: &Context, options: LoadOptions, timestamp: &str) -> Result<LoadPlan> {
     check_level(options.log_level)?;
     let profile = ctx.profile(&options.profile)?;
     let dir = &options.dir;
@@ -449,6 +456,7 @@ pub fn plan_load(ctx: &Context, options: LoadOptions) -> Result<LoadPlan> {
         .canonicalize()
         .map_err(Error::io_at("cannot open", dir))?;
     let tables = dumps::table_count(&dir);
+    let log = command::load_log(&dir, &profile.name, timestamp);
 
     let name = dir.file_name().unwrap_or_default().to_string_lossy();
     let parent = dir.parent().unwrap_or(Path::new("/"));
@@ -490,6 +498,7 @@ pub fn plan_load(ctx: &Context, options: LoadOptions) -> Result<LoadPlan> {
         tool_path,
         dir,
         tables,
+        log,
         options,
     })
 }
@@ -500,10 +509,10 @@ impl LoadPlan {
         answer == self.target
     }
 
-    pub fn prepare(self, ctx: &Context, timestamp: &str) -> Result<Prepared> {
+    pub fn prepare(self, ctx: &Context) -> Result<Prepared> {
         let options = &self.options;
         let defaults = run_defaults(ctx, &self.profile, options.log_level, !options.dry_run)?;
-        let log = command::load_log(&self.dir, &self.profile.name, timestamp);
+        let log = self.log;
         let invocation = command::myloader(&command::Load {
             program: &self.program,
             defaults_file: defaults.path(),
@@ -535,6 +544,100 @@ impl LoadPlan {
             _defaults: defaults,
         })
     }
+}
+
+// --- Show command ------------------------------------------------------------------
+
+/// What "Show command" shows: the summary of the plan and the command line.
+#[derive(Debug, Clone)]
+pub struct CommandPreview {
+    pub summary: Vec<Line>,
+    pub command: String,
+}
+
+/// The summary and the command of a dump, to be pasted and run later.
+///
+/// Not a dry run of the real run: that one names a temporary copy of the
+/// profile (see [`TEMPORARY_DEFAULTS_NOTE`]), which is gone by the time the
+/// command is pasted. This one names the profile itself.
+pub fn preview_dump(
+    ctx: &Context,
+    mut options: DumpOptions,
+    timestamp: &str,
+) -> Result<CommandPreview> {
+    check_level(options.log_level)?;
+    let ctx = for_pasting(
+        ctx,
+        Tool::Mydumper,
+        &mut options.log_level,
+        &mut options.extra_args,
+    );
+    options.dry_run = true;
+    let plan = plan_dump(&ctx, options, timestamp)?;
+    let summary = plan.summary.clone();
+    let prepared = plan.prepare(&ctx)?;
+    Ok(CommandPreview {
+        summary,
+        command: prepared.invocation.preview(),
+    })
+}
+
+/// As [`preview_dump`], for a load. Nothing is asked: nothing is changed.
+pub fn preview_load(
+    ctx: &Context,
+    mut options: LoadOptions,
+    timestamp: &str,
+) -> Result<CommandPreview> {
+    check_level(options.log_level)?;
+    let ctx = for_pasting(
+        ctx,
+        Tool::Myloader,
+        &mut options.log_level,
+        &mut options.extra_args,
+    );
+    options.dry_run = true;
+    let plan = plan_load(&ctx, options, timestamp)?;
+    let summary = plan.summary.clone();
+    let prepared = plan.prepare(&ctx)?;
+    Ok(CommandPreview {
+        summary,
+        command: prepared.invocation.preview(),
+    })
+}
+
+/// Makes a command that still works when it is pasted into a terminal later.
+///
+/// A real run gets its log level and the settings' arguments of `tool` in a
+/// temporary copy of the profile, which is gone by then. So the command
+/// names the profile itself, and they go on the command line instead, in
+/// this order: `--verbose <level>`, the settings' arguments, `extra_args`.
+/// Returns the context to plan with: a copy without the settings' arguments.
+///
+/// The pasted command is then close to the run, not the same: mydumper and
+/// myloader let a value in the profile win over the same option on the
+/// command line, so an argument counts only where the profile sets nothing.
+fn for_pasting(
+    ctx: &Context,
+    tool: Tool,
+    log_level: &mut Option<u8>,
+    extra_args: &mut Vec<String>,
+) -> Context {
+    let mut ctx = ctx.clone();
+    let options = std::mem::take(&mut ctx.settings.options);
+    let arguments = match tool {
+        Tool::Mydumper => options.mydumper.arguments,
+        Tool::Myloader => options.myloader.arguments,
+        Tool::Mysql | Tool::Zstd => String::new(),
+    };
+    let mut args = Vec::new();
+    if let Some(level) = log_level.take() {
+        args.extend(["--verbose".to_string(), level.to_string()]);
+    }
+    // Arguments that cannot be read are left out here; a real run says why.
+    args.extend(settings::split_arguments(&arguments).unwrap_or_default());
+    args.append(extra_args);
+    *extra_args = args;
+    ctx
 }
 
 // --- Prepared: ready to run -----------------------------------------------------------
@@ -1291,8 +1394,8 @@ dump-dir = ~/dumps
             fs::write(plain.join(file), "x").unwrap();
         }
         let env = |ctx: &Context, dir: &Path| {
-            let plan = plan_load(ctx, load_options(dir))?;
-            Ok::<_, Error>(plan.prepare(ctx, TS)?.invocation.env)
+            let plan = plan_load(ctx, load_options(dir), TS)?;
+            Ok::<_, Error>(plan.prepare(ctx)?.invocation.env)
         };
 
         // zstd is off PATH, in a folder Slipdock also looks in.
@@ -1331,7 +1434,7 @@ dump-dir = ~/dumps
             .join("dumps/example_db__example__20260101-000000");
         dump_fixture(&dir, true);
 
-        let plan = plan_load(&s.ctx, load_options(&dir)).unwrap();
+        let plan = plan_load(&s.ctx, load_options(&dir), TS).unwrap();
         assert_eq!(plan.target, "example_db");
         assert_eq!(plan.server, "example_user@db.example.test:3306");
         assert!(plan.confirms("example_db"));
@@ -1344,7 +1447,7 @@ dump-dir = ~/dumps
              Target    example_db  tables in the dump are dropped and recreated\n"
         );
 
-        let prepared = plan.prepare(&s.ctx, TS).unwrap();
+        let prepared = plan.prepare(&s.ctx).unwrap();
         let log = format!("{}__load_example_{TS}.log", dir.display());
         assert_eq!(
             args(&prepared),
@@ -1380,12 +1483,13 @@ dump-dir = ~/dumps
                 target: Some("copy_db".into()),
                 ..load_options(&good)
             },
+            TS,
         )
         .unwrap();
         assert_eq!(plan.target, "copy_db");
 
         let error = |dir: &Path| {
-            plan_load(&s.ctx, load_options(dir))
+            plan_load(&s.ctx, load_options(dir), TS)
                 .err()
                 .unwrap()
                 .to_string()
@@ -1403,7 +1507,7 @@ dump-dir = ~/dumps
         let dir = s.temp.path().canonicalize().unwrap().join("dump");
         dump_fixture(&dir, true);
         let relative = dir.strip_prefix("/").unwrap();
-        let error = plan_load(&s.ctx, load_options(relative))
+        let error = plan_load(&s.ctx, load_options(relative), TS)
             .err()
             .unwrap()
             .to_string();
@@ -1611,9 +1715,9 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
                 dry_run: false,
                 ..load_options(&dir)
             };
-            let prepared = plan_load(&s.ctx, options)
+            let prepared = plan_load(&s.ctx, options, TS)
                 .unwrap()
-                .prepare(&s.ctx, TS)
+                .prepare(&s.ctx)
                 .unwrap();
             let outcome = run_to_end(&prepared);
             prepared.report(&outcome)
@@ -1658,9 +1762,9 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
                 dry_run: false,
                 ..load_options(&dir)
             };
-            let prepared = plan_load(&s.ctx, options)
+            let prepared = plan_load(&s.ctx, options, TS)
                 .unwrap()
-                .prepare(&s.ctx, TS)
+                .prepare(&s.ctx)
                 .unwrap();
             let outcome = run_to_end(&prepared);
             prepared.report(&outcome)
@@ -1708,9 +1812,9 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
         let s = setup(PROFILE);
         let dir = s.ctx.home.as_ref().unwrap().join("dumps/d");
         dump_fixture(&dir, true);
-        let prepared = plan_load(&s.ctx, load_options(&dir))
+        let prepared = plan_load(&s.ctx, load_options(&dir), TS)
             .unwrap()
-            .prepare(&s.ctx, TS)
+            .prepare(&s.ctx)
             .unwrap();
         assert!(!prepared.log.exists());
         let mut state = RunState::default();
@@ -1932,5 +2036,130 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
                 .plain()
                 .starts_with("! Interrupted.\n✗ Dump did not finish (exit 130)")
         );
+    }
+
+    // --- Show command ---
+
+    /// The index of `word` among the words of `command`; fails when it is
+    /// missing.
+    fn position(command: &str, word: &str) -> usize {
+        command
+            .split_whitespace()
+            .position(|w| w == word)
+            .unwrap_or_else(|| panic!("{word} is missing from {command}"))
+    }
+
+    #[test]
+    fn show_command_of_a_dump_names_the_profile_and_carries_level_and_arguments() {
+        let mut s = setup(PROFILE);
+        s.ctx.settings.options.mydumper.arguments = "--threads 12 --routines".into();
+        s.ctx.settings.options.myloader.arguments = "--threads=6".into();
+        let options = DumpOptions {
+            log_level: Some(3),
+            extra_args: vec!["--events".into()],
+            dry_run: false,
+            ..dump_options()
+        };
+        let preview = preview_dump(&s.ctx, options, TS).unwrap();
+
+        // The profile itself, not a temporary copy that is gone when the
+        // command is pasted.
+        let command = &preview.command;
+        assert!(
+            command.contains(&format!("--defaults-file {}", s.cnf.display())),
+            "{command}"
+        );
+        // The level first, then the settings' arguments, then the run's own.
+        let verbose = position(command, "--verbose");
+        assert_eq!(position(command, "3"), verbose + 1, "{command}");
+        let threads = position(command, "--threads");
+        assert_eq!(position(command, "12"), threads + 1, "{command}");
+        let routines = position(command, "--routines");
+        let events = position(command, "--events");
+        assert!(
+            verbose < threads && threads < routines && routines < events,
+            "{command}"
+        );
+        // myloader's arguments stay with myloader.
+        assert!(!command.contains("--threads=6"), "{command}");
+        // The summary describes the command shown: no temporary copy holds a
+        // log level or arguments. The dump folder carries the timestamp.
+        let summary = report::plain(&preview.summary);
+        assert!(!summary.contains("Log level"), "{summary}");
+        assert!(!summary.contains("Arguments"), "{summary}");
+        assert!(
+            summary.contains(&format!("example_db__example__{TS}")),
+            "{summary}"
+        );
+        // The settings themselves are not changed.
+        assert_eq!(
+            s.ctx.settings.options.mydumper.arguments,
+            "--threads 12 --routines"
+        );
+    }
+
+    #[test]
+    fn show_command_of_a_load_carries_the_arguments_of_myloader() {
+        let mut s = setup(PROFILE);
+        s.ctx.settings.options.mydumper.arguments = "--routines".into();
+        s.ctx.settings.options.myloader.arguments = "--threads=6".into();
+        let dir = s
+            .ctx
+            .home
+            .as_ref()
+            .unwrap()
+            .join("dumps/example_db__example__20260101-000000");
+        dump_fixture(&dir, true);
+        let options = LoadOptions {
+            log_level: Some(2),
+            dry_run: false,
+            ..load_options(&dir)
+        };
+        let preview = preview_load(&s.ctx, options, TS).unwrap();
+
+        let command = &preview.command;
+        assert!(
+            command.contains(&format!("--defaults-file {}", s.cnf.display())),
+            "{command}"
+        );
+        let verbose = position(command, "--verbose");
+        assert_eq!(position(command, "2"), verbose + 1, "{command}");
+        assert!(position(command, "--threads=6") > verbose, "{command}");
+        assert!(!command.contains("--routines"), "{command}");
+        // The log is named with the timestamp given to the plan.
+        assert!(
+            command.contains(&format!("__load_example_{TS}.log")),
+            "{command}"
+        );
+        let summary = report::plain(&preview.summary);
+        assert!(summary.contains("  Target    example_db"), "{summary}");
+    }
+
+    #[test]
+    fn show_command_leaves_out_arguments_it_cannot_read_and_checks_the_level() {
+        let mut s = setup(PROFILE);
+        // A real run refuses these; the shown command leaves them out.
+        s.ctx.settings.options.mydumper.arguments = "--where 'id > 1".into();
+        let preview = preview_dump(&s.ctx, dump_options(), TS).unwrap();
+        assert!(!preview.command.contains("--where"), "{}", preview.command);
+        // No level given: none is added.
+        assert!(
+            !preview.command.contains("--verbose"),
+            "{}",
+            preview.command
+        );
+
+        let error = preview_dump(
+            &s.ctx,
+            DumpOptions {
+                log_level: Some(4),
+                ..dump_options()
+            },
+            TS,
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("--log-level must be 0-3"), "{error}");
     }
 }
