@@ -7,7 +7,7 @@
 //!        |                     (a dry run shows prepared.invocation and stops)
 //!   prepared.start()           run the tool, events over a channel (see `run`)
 //!        |
-//!   prepared.report(outcome)   judge the result, build the report
+//!   Finished::new(...)         judge the result: report, notice, exit code
 //! ```
 //!
 //! Planning and preparing are separate so that nothing secret exists while
@@ -20,7 +20,7 @@ use std::sync::Arc;
 use crate::command::{self, Invocation};
 use crate::profile::{PasswordStore, Profile};
 use crate::report::{self, Line, Report};
-use crate::run::{self, Outcome, Running};
+use crate::run::{self, Cancel, Outcome, Running};
 use crate::secrets::SecretStore;
 use crate::settings::{self, Settings};
 use crate::tool_event::{self, RunState};
@@ -758,6 +758,70 @@ impl Prepared {
             }
         }
         false
+    }
+}
+
+/// The exit code of a run that succeeded.
+pub const OK: i32 = 0;
+/// The exit code of a run that failed.
+pub const FAILED: i32 = 1;
+/// The exit code of an interrupted run, following shell custom.
+pub const INTERRUPTED: i32 = 130;
+
+/// How a run ended, decided once for both front ends.
+#[derive(Debug, Clone)]
+pub struct Finished {
+    pub report: Report,
+    /// The desktop notification for the report.
+    pub notice: report::Notice,
+    /// True when the run was cancelled, whether or not the tool exited
+    /// before the watcher saw it.
+    pub interrupted: bool,
+    /// The process exit code: [`OK`] when the report is a success, else
+    /// [`INTERRUPTED`] or [`FAILED`].
+    pub exit_code: i32,
+    /// After a failed run: what the tool printed, whole up to 200 lines,
+    /// with `… N more lines in the log` when there was more.
+    pub tool_output: Option<String>,
+    /// After a failed run: the tool output above is all the tool printed,
+    /// so a view of the log can leave that part out.
+    pub quoted_in_full: bool,
+}
+
+impl Finished {
+    /// Judges a finished run. `cancel` is the run's switch: once set, the
+    /// run counts as interrupted even when the tool exited first (Ctrl-C in
+    /// a terminal reaches the tool too, and it can be quicker to exit than
+    /// the watcher is to notice).
+    pub fn new(prepared: &Prepared, mut outcome: Outcome, cancel: &Cancel) -> Finished {
+        outcome.interrupted |= cancel.is_cancelled();
+        let failed = outcome.exit_code() != 0;
+        let quoted_in_full = failed && outcome.output_lines <= outcome.output.len();
+        let tool_output = (failed && !outcome.output.is_empty()).then(|| {
+            let mut text = outcome.output.join("\n");
+            let more = outcome.output_lines.saturating_sub(outcome.output.len());
+            if more > 0 {
+                text.push_str(&format!("\n… {more} more lines in the log"));
+            }
+            text
+        });
+        let report = prepared.report(&outcome);
+        let notice = prepared.notice(&report);
+        let exit_code = if report.success {
+            OK
+        } else if outcome.interrupted {
+            INTERRUPTED
+        } else {
+            FAILED
+        };
+        Finished {
+            report,
+            notice,
+            interrupted: outcome.interrupted,
+            exit_code,
+            tool_output,
+            quoted_in_full,
+        }
     }
 }
 
@@ -1679,6 +1743,122 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
         assert!(
             text.contains("It reported:\n    Couldn't get master position"),
             "{text}"
+        );
+    }
+
+    /// A prepared dump whose folder is complete, or not.
+    fn prepared_dump(s: &Setup, complete: bool) -> Prepared {
+        let options = DumpOptions {
+            dry_run: false,
+            ..dump_options()
+        };
+        let prepared = plan_dump(&s.ctx, options, TS)
+            .unwrap()
+            .prepare(&s.ctx)
+            .unwrap();
+        let Kind::Dump { out } = &prepared.kind else {
+            unreachable!()
+        };
+        dump_fixture(out, complete);
+        if !complete {
+            fs::remove_file(out.join("metadata")).ok();
+        }
+        prepared
+    }
+
+    #[test]
+    fn the_exit_code_follows_the_report_then_the_interrupt() {
+        let s = setup(PROFILE);
+        let never = Cancel::default();
+        let cancelled = Cancel::default();
+        cancelled.cancel();
+
+        let done = prepared_dump(&s, true);
+        assert_eq!(
+            Finished::new(&done, outcome_with(0, RunState::default()), &never).exit_code,
+            OK
+        );
+        // A complete dump is a success, whatever mydumper exited with.
+        assert_eq!(
+            Finished::new(&done, outcome_with(1, RunState::default()), &never).exit_code,
+            OK
+        );
+        // So is a cancelled one whose dump got complete all the same.
+        let late = Finished::new(&done, outcome_with(0, RunState::default()), &cancelled);
+        assert!(late.interrupted);
+        assert_eq!(late.exit_code, OK);
+
+        let partial = prepared_dump(&s, false);
+        let failed = Finished::new(&partial, outcome_with(1, RunState::default()), &never);
+        assert_eq!(failed.exit_code, FAILED);
+        assert!(!failed.interrupted);
+        assert_eq!(failed.notice, partial.notice(&failed.report));
+        let interrupted = Finished::new(&partial, outcome_with(1, RunState::default()), &cancelled);
+        assert_eq!(interrupted.exit_code, INTERRUPTED);
+        assert!(interrupted.interrupted);
+        assert!(interrupted.report.plain().starts_with("! Interrupted.\n"));
+    }
+
+    #[test]
+    fn the_tool_output_is_quoted_with_how_many_lines_are_left_out() {
+        let s = setup(PROFILE);
+        let never = Cancel::default();
+        let prepared = prepared_dump(&s, false);
+        let printed = |lines: &[&str], total: usize, code: i32| Outcome {
+            output: lines.iter().map(|l| l.to_string()).collect(),
+            output_lines: total,
+            ..outcome_with(code, RunState::default())
+        };
+
+        let all = Finished::new(&prepared, printed(&["one", "two"], 2, 1), &never);
+        assert_eq!(all.tool_output.as_deref(), Some("one\ntwo"));
+        assert!(all.quoted_in_full);
+
+        let cut = Finished::new(&prepared, printed(&["one", "two"], 5, 1), &never);
+        assert_eq!(
+            cut.tool_output.as_deref(),
+            Some("one\ntwo\n… 3 more lines in the log")
+        );
+        assert!(!cut.quoted_in_full);
+
+        // A run that exited 0 quotes nothing, and the log keeps it all.
+        let ok = Finished::new(&prepared, printed(&["one"], 1, 0), &never);
+        assert_eq!(ok.tool_output, None);
+        assert!(!ok.quoted_in_full);
+    }
+
+    #[test]
+    fn a_cancelled_run_is_interrupted_even_when_the_tool_exited_0_first() {
+        let s = setup(PROFILE);
+        let body = format!(
+            "if [ \"$1\" = --version ]; then {}; exit 0; fi\nexit 0",
+            version_only("mydumper")
+        );
+        fake_tool(&s.ctx.dirs.path[0], "mydumper", &body);
+        let prepared = prepared_dump(&s, false);
+        let running = prepared.start().unwrap();
+        let outcome = running
+            .events
+            .iter()
+            .find_map(|event| match event {
+                Event::Finished(outcome) => Some(outcome),
+                Event::Progress(_) => None,
+            })
+            .unwrap();
+        // The tool was gone before anyone asked it to stop.
+        assert!(!outcome.interrupted);
+        assert_eq!(outcome.code, Some(0));
+        running.cancel.cancel();
+        let finished = Finished::new(&prepared, outcome, &running.cancel);
+        assert!(finished.interrupted);
+        assert_eq!(finished.exit_code, INTERRUPTED);
+        assert!(
+            finished
+                .report
+                .plain()
+                .starts_with("! Interrupted.\n✗ Dump did not finish (exit 130)"),
+            "{}",
+            finished.report.plain()
         );
     }
 

@@ -19,7 +19,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme, Icon, IconName, Sizable, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use slipdock_core::job::Prepared;
+use slipdock_core::job::{Finished, Prepared};
 use slipdock_core::report::{self, Line, Report};
 use slipdock_core::run::{Cancel, Event, LogReader, Progress};
 use slipdock_core::tool_event::{self, DateTime, Level, RunState, Stage, TableStatus};
@@ -144,30 +144,27 @@ impl RunView {
                 self.progress = Some(*progress);
             }
             Event::Finished(outcome) => {
+                // The same report the command line tool prints.
+                let cancel = self.cancel.take().unwrap_or_default();
+                let finished = self
+                    .prepared
+                    .take()
+                    .map(|prepared| Finished::new(&prepared, outcome, &cancel));
                 // After a failed run the report shows what the tool printed,
                 // so the log box leaves that part out, unless the report
                 // did not get all of it.
-                let failed = outcome.exit_code() != 0;
-                let quoted_in_full = failed && outcome.output_lines <= outcome.output.len();
-                if failed && !outcome.output.is_empty() {
-                    let mut text = outcome.output.join("\n");
-                    let more = outcome.output_lines - outcome.output.len();
-                    if more > 0 {
-                        text.push_str(&format!("\n… {more} more lines in the log"));
-                    }
+                if let Some(text) = finished.as_ref().and_then(|f| f.tool_output.as_deref()) {
                     self.tool_output =
-                        Some(cx.new(|_| LogView::quote(&text, "Copy the tool output").rows(20)));
+                        Some(cx.new(|_| LogView::quote(text, "Copy the tool output").rows(20)));
                 }
+                let quoted_in_full = finished.as_ref().is_some_and(|f| f.quoted_in_full);
                 let lines = self.reader.finish(!quoted_in_full);
                 self.add_to_log(lines, cx);
                 self.log_view.update(cx, |view, cx| view.set_finished(cx));
-                // The same report the command line tool prints.
-                if let Some(prepared) = self.prepared.take() {
-                    let report = prepared.report(&outcome);
-                    crate::state::notify(&prepared.notice(&report), cx);
-                    self.report = Some(report);
+                if let Some(finished) = finished {
+                    crate::state::notify(&finished.notice, cx);
+                    self.report = Some(finished.report);
                 }
-                self.cancel = None;
             }
         }
         // Tells GPUI this view changed and must be drawn again.

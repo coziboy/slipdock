@@ -94,7 +94,9 @@ pub enum Event {
 }
 
 /// A switch that asks the running tool to stop. It can be cloned and used
-/// from any thread; the watcher thread sees it on its next tick.
+/// from any thread; the watcher thread sees it on its next tick. Once set it
+/// stays set, so it also tells afterwards that the run was cancelled (see
+/// [`crate::job::Finished`]).
 #[derive(Debug, Clone, Default)]
 pub struct Cancel(Arc<AtomicBool>);
 

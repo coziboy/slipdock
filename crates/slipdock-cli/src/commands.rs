@@ -8,7 +8,9 @@ use std::process::Command as Process;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use slipdock_core::job::{self, Context, DumpOptions, LoadOptions, Prepared};
+use slipdock_core::job::{
+    self, Context, DumpOptions, FAILED, Finished, INTERRUPTED, LoadOptions, OK, Prepared,
+};
 use slipdock_core::platform::{self, PackageManager};
 use slipdock_core::profile::{self, PasswordStore};
 use slipdock_core::report;
@@ -19,9 +21,6 @@ use slipdock_core::{Error, Result, dumps, secrets};
 
 use crate::cli::{PasswordCommand, RunOptions, Shell, ToolName, ToolsCommand};
 use crate::ui;
-
-const OK: i32 = 0;
-const FAILED: i32 = 1;
 
 // --- Profiles ----------------------------------------------------------------------
 
@@ -161,7 +160,7 @@ fn execute(prepared: &Prepared, run: &RunOptions, interrupt: &AtomicBool) -> Res
     }
     if interrupt.load(Ordering::SeqCst) {
         ui::warn("Interrupted.");
-        return Ok(130);
+        return Ok(INTERRUPTED);
     }
 
     let running = prepared.start()?;
@@ -186,22 +185,20 @@ fn execute(prepared: &Prepared, run: &RunOptions, interrupt: &AtomicBool) -> Res
         }
     }
     line.clear();
-    let mut outcome = outcome.ok_or_else(|| Error::msg("the run ended without a result"))?;
-    // Ctrl-C in a terminal reaches the tool as well as us. If the tool was
-    // quicker to exit than the watcher was to notice, the outcome does not
-    // know about the interrupt yet; the signal flag does.
+    // A signal that came after the last event still counts: the core
+    // judges the run interrupted once its cancel switch is set.
     if interrupt.load(Ordering::SeqCst) {
-        outcome.interrupted = true;
+        running.cancel.cancel();
     }
+    let outcome = outcome.ok_or_else(|| Error::msg("the run ended without a result"))?;
 
-    let report = prepared.report(&outcome);
-    if report.success {
-        ui::print_lines(&report.lines);
-        Ok(OK)
+    let finished = Finished::new(prepared, outcome, &running.cancel);
+    if finished.report.success {
+        ui::print_lines(&finished.report.lines);
     } else {
-        ui::print_lines_err(&report.lines);
-        Ok(if outcome.interrupted { 130 } else { FAILED })
+        ui::print_lines_err(&finished.report.lines);
     }
+    Ok(finished.exit_code)
 }
 
 // --- Dumps ---------------------------------------------------------------------------
