@@ -120,23 +120,17 @@ impl DumpsView {
     }
 
     /// The dumps of a folder that the filter lets through, with their place
-    /// in the folder's list. The filter looks at the folder name and at the
-    /// date as it is shown, without regard to case.
+    /// in the folder's list. The rule is [`dumps::matches`].
     pub(crate) fn matching<'a>(
         &self,
         found: &'a [DumpInfo],
         cx: &App,
     ) -> Vec<(usize, &'a DumpInfo)> {
-        let filter = self.filter.read(cx).value().trim().to_lowercase();
+        let filter = self.filter.read(cx).value();
         found
             .iter()
             .enumerate()
-            .filter(|(_, dump)| {
-                filter.is_empty()
-                    || dump.name.to_lowercase().contains(&filter)
-                    || dumps::taken(&dump.name)
-                        .is_some_and(|taken| taken.to_lowercase().contains(&filter))
-            })
+            .filter(|(_, dump)| dumps::matches(&dump.name, &filter))
             .collect()
     }
 

@@ -59,21 +59,97 @@ pub fn list(root: &Path) -> Vec<DumpInfo> {
     dumps
 }
 
+/// The name Slipdock gives a dump folder: `<db>__<profile>__<YYYYmmdd-HHMMSS>`.
+/// A folder named `<anything>__<YYYYmmdd-HHMMSS>` reads as one without a
+/// profile. Written with `Display`, it gives the folder name back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpName {
+    /// Everything before the profile: the database, or the whole front of a
+    /// name that has no profile.
+    pub database: String,
+    pub profile: Option<String>,
+    /// The `YYYYmmdd-HHMMSS` at the end, as it is written in the name.
+    pub taken: String,
+}
+
+impl DumpName {
+    /// `None` when the name does not end in `__<YYYYmmdd-HHMMSS>`.
+    pub fn parse(name: &str) -> Option<DumpName> {
+        let (database, profile, taken) = split(name)?;
+        Some(DumpName {
+            database: database.to_string(),
+            profile: profile.map(str::to_string),
+            taken: taken.to_string(),
+        })
+    }
+
+    /// When the dump was taken, as it is shown: `10 Nov 2026, 17:39`. A
+    /// stamp that is not a date (only possible when built by hand) is shown
+    /// as it is.
+    pub fn shown_date(&self) -> String {
+        stamp_time(&self.taken).map_or_else(
+            || self.taken.clone(),
+            |time| time.strftime("%-d %b %Y, %H:%M").to_string(),
+        )
+    }
+
+    /// Whether the filter typed on the Dumps screen lets the dump through:
+    /// an empty filter does, and so does one found, without regard to case,
+    /// in the folder name or in the date as it is shown.
+    pub fn matches(&self, filter: &str) -> bool {
+        let filter = filter.trim().to_lowercase();
+        filter.is_empty()
+            || self.to_string().to_lowercase().contains(&filter)
+            || self.shown_date().to_lowercase().contains(&filter)
+    }
+}
+
+impl std::fmt::Display for DumpName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.profile {
+            Some(profile) => write!(f, "{}__{profile}__{}", self.database, self.taken),
+            None => write!(f, "{}__{}", self.database, self.taken),
+        }
+    }
+}
+
+/// [`DumpName::matches`] for any folder name. A folder named by hand is
+/// matched on its name alone.
+pub fn matches(name: &str, filter: &str) -> bool {
+    match DumpName::parse(name) {
+        Some(dump) => dump.matches(filter),
+        None => {
+            let filter = filter.trim().to_lowercase();
+            filter.is_empty() || name.to_lowercase().contains(&filter)
+        }
+    }
+}
+
+/// A name cut into `(database, profile, stamp)`. `None` without a valid
+/// stamp at the end; no profile when its segment is missing or empty.
+fn split(name: &str) -> Option<(&str, Option<&str>, &str)> {
+    let (rest, stamp) = name.rsplit_once("__")?;
+    stamp_time(stamp)?;
+    Some(match rest.rsplit_once("__") {
+        Some((database, profile)) if !profile.is_empty() => (database, Some(profile), stamp),
+        _ => (rest, None, stamp),
+    })
+}
+
+fn stamp_time(stamp: &str) -> Option<jiff::civil::DateTime> {
+    jiff::civil::DateTime::strptime("%Y%m%d-%H%M%S", stamp).ok()
+}
+
 /// When a dump was taken, read from the `__<YYYYmmdd-HHMMSS>` at the end of
 /// its name: `10 Nov 2026, 17:39`. `None` for a folder named differently.
 pub fn taken(name: &str) -> Option<String> {
-    let (_, stamp) = name.rsplit_once("__")?;
-    let time = jiff::civil::DateTime::strptime("%Y%m%d-%H%M%S", stamp).ok()?;
-    Some(time.strftime("%-d %b %Y, %H:%M").to_string())
+    DumpName::parse(name).map(|dump| dump.shown_date())
 }
 
 /// The profile a dump was taken with, read from the `<db>__<profile>__<time>`
 /// name Slipdock gives a dump. `None` for a folder named differently.
 pub fn profile_of(name: &str) -> Option<&str> {
-    taken(name)?;
-    let (rest, _) = name.rsplit_once("__")?;
-    let (_, profile) = rest.rsplit_once("__")?;
-    (!profile.is_empty()).then_some(profile)
+    split(name)?.1
 }
 
 /// Deletes a dump for good: the folder and the files Slipdock wrote beside
@@ -404,6 +480,78 @@ mod tests {
         );
         assert_eq!(taken("a_folder_named_by_hand"), None);
         assert_eq!(taken("example_db__example__20261340-000000"), None);
+    }
+
+    #[test]
+    fn a_dump_name_round_trips() {
+        let name = DumpName {
+            database: "example_db".into(),
+            profile: Some("example".into()),
+            taken: "20261110-173915".into(),
+        };
+        assert_eq!(name.to_string(), "example_db__example__20261110-173915");
+        assert_eq!(DumpName::parse(&name.to_string()), Some(name.clone()));
+        assert_eq!(name.shown_date(), "10 Nov 2026, 17:39");
+        // A database with `__` in it keeps it: the profile is the last part.
+        let odd = DumpName::parse("a__b__example__20260102-030405").unwrap();
+        assert_eq!(odd.database, "a__b");
+        assert_eq!(odd.profile.as_deref(), Some("example"));
+        assert_eq!(odd.to_string(), "a__b__example__20260102-030405");
+    }
+
+    #[test]
+    fn a_dump_name_may_have_no_profile() {
+        for (name, database) in [
+            ("example__20260102-030405", "example"),
+            ("db____20260102-030405", "db__"),
+            ("__20260102-030405", ""),
+        ] {
+            let parsed = DumpName::parse(name).unwrap();
+            assert_eq!(parsed.database, database, "{name}");
+            assert_eq!(parsed.profile, None, "{name}");
+            assert_eq!(parsed.taken, "20260102-030405", "{name}");
+            assert_eq!(parsed.to_string(), name);
+        }
+    }
+
+    #[test]
+    fn a_name_without_a_valid_stamp_is_not_a_dump_name() {
+        for name in [
+            "by-hand",
+            "a_folder_named_by_hand",
+            "example_db__example__today",
+            "example_db__example__20261340-000000",
+            "example_db__example__20260102-030405.log",
+            "example_db__example_20260102-030405",
+            "",
+        ] {
+            assert_eq!(DumpName::parse(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_filter_looks_at_the_name_and_the_shown_date() {
+        let name = "example_db__example__20260302-100500";
+        let dump = DumpName::parse(name).unwrap();
+        for filter in [
+            "",
+            "  ",
+            "EXAMPLE_DB",
+            "20260302-1005",
+            "2 mar 2026",
+            " 10:05 ",
+        ] {
+            assert!(dump.matches(filter), "{filter:?}");
+            assert!(matches(name, filter), "{filter:?}");
+        }
+        for filter in ["1 Jan 2026", "nothing like this", "staging"] {
+            assert!(!dump.matches(filter), "{filter:?}");
+            assert!(!matches(name, filter), "{filter:?}");
+        }
+        // A folder named by hand is matched on its name alone.
+        assert!(matches("Notes from March", ""));
+        assert!(matches("Notes from March", "march"));
+        assert!(!matches("Notes from March", "2 mar 2026"));
     }
 
     #[test]

@@ -182,7 +182,12 @@ pub fn mysql_query(program: &Path, defaults_file: &Path, sql: &str, tls_off: boo
 
 /// `<db>__<profile>__<YYYYmmdd-HHMMSS>`: the folder name of a new dump.
 pub fn dump_name(database: &str, profile: &str, timestamp: &str) -> String {
-    format!("{database}__{profile}__{timestamp}")
+    crate::dumps::DumpName {
+        database: database.to_string(),
+        profile: Some(profile.to_string()),
+        taken: timestamp.to_string(),
+    }
+    .to_string()
 }
 
 /// Files that sit beside a dump folder share its name: `<dump>.log`,
