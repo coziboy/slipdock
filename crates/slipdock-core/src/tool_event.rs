@@ -14,11 +14,12 @@
 //! run into what a front end shows: the stage, the files and tables done,
 //! what each thread is on, the problems so far and the closing summary.
 //! A log in the older text form gives a `RunState` too, with only the file
-//! count (from myloader's `Progress X of Y`).
+//! count (from myloader's `Progress X of Y`) and the `[ERROR]`, `[WARNING]`
+//! and `[CRITICAL]` lines.
 //!
 //! The tools write every value as a string, numbers included.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// A time of day as the tools log it, local and without a zone.
@@ -356,6 +357,11 @@ pub struct RunState {
     /// Loads: bytes of finished files and the time they took, in
     /// milliseconds summed over the threads: the speed of one thread.
     pub speed: (u64, u64),
+    /// A text log: the text after `[ERROR] - `, `[WARNING] - ` or
+    /// `[CRITICAL] - ` of each such line, distinct and sorted.
+    pub text_problems: BTreeSet<String>,
+    /// How many lines with text were taken in.
+    pub log_lines: usize,
 }
 
 /// Where one table is.
@@ -815,14 +821,31 @@ impl RunState {
 
     /// Takes in one log line, JSON or text.
     pub fn take_line(&mut self, line: &str) {
+        if !line.trim().is_empty() {
+            self.log_lines += 1;
+        }
         match ToolEvent::parse(line) {
             Some(event) => self.apply(&event),
             None => {
-                if let Some((done, total)) = crate::run::last_restore_progress(line) {
+                if let Some((done, total)) = last_restore_progress(line) {
                     self.files = Some((done as u64, total as u64));
                     self.stage = self.stage.max(Some(Stage::Data));
                 }
+                if let Some(problem) = text_problem(line) {
+                    self.text_problems.insert(problem);
+                }
             }
+        }
+    }
+
+    /// The problems the log names, for a report: the text of each problem
+    /// event of a JSON log, without ignored errors; for a text log, the
+    /// [`text_problems`](Self::text_problems).
+    pub fn problem_texts(&self) -> Vec<String> {
+        if self.json {
+            self.problems.iter().map(|p| p.text.clone()).collect()
+        } else {
+            self.text_problems.iter().cloned().collect()
         }
     }
 
@@ -966,6 +989,31 @@ impl RunState {
         let (done, total) = self.files?;
         (total > 0).then(|| (done as f32 / total as f32).min(1.0))
     }
+}
+
+/// The last `Progress X of Y` in myloader's log text: files restored and
+/// the total. (Its `part N of M` and `Tables X of Y` counters are left out:
+/// the first counts a queue, the second stays at 0 until the very end.)
+fn last_restore_progress(text: &str) -> Option<(usize, usize)> {
+    text.lines().rev().find_map(|line| {
+        let rest = line.split_once("Progress ")?.1;
+        let (done, rest) = rest.split_once(" of ")?;
+        let total: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let (done, total) = (done.trim().parse().ok()?, total.parse().ok()?);
+        (total > 0 && done <= total).then_some((done, total))
+    })
+}
+
+/// The text after `[ERROR] - `, `[WARNING] - ` or `[CRITICAL] - ` of a
+/// line of a text log.
+fn text_problem(line: &str) -> Option<String> {
+    ["[ERROR]", "[WARNING]", "[CRITICAL]"]
+        .iter()
+        .find_map(|level| {
+            let at = line.find(level)?;
+            let rest = &line[at + level.len()..];
+            Some(rest.strip_prefix(" - ").unwrap_or(rest).to_string())
+        })
 }
 
 /// A log line made readable: an event becomes [`ToolEvent::readable`], any
@@ -1214,6 +1262,47 @@ mod tests {
         state.take_text(DUMP);
         assert_eq!(state.rows_done(), (2, 2));
         assert_eq!(state.share(None).unwrap().fraction, 1.0);
+    }
+
+    #[test]
+    fn the_last_restore_progress_is_read_from_myloader_lines() {
+        let text = "2026-11-27 16:29:59 [INFO] - Thread 4: restoring db.t part 43 of 19 from db.t.00530.sql.zst | Progress 621 of 698. Tables 0 of 65 completed\n\
+                    2026-11-27 16:30:01 [INFO] - Thread 1: restoring db.a part 192 of 57 from db.a.00295.sql.zst | Progress 622 of 698. Tables 0 of 65 completed\n\
+                    2026-11-27 16:30:02 [INFO] - Thread 1: shutting down\n";
+        assert_eq!(last_restore_progress(text), Some((622, 698)));
+        assert_eq!(last_restore_progress("no progress here\n"), None);
+        assert_eq!(last_restore_progress(""), None);
+    }
+
+    #[test]
+    fn text_log_problems_are_distinct_and_sorted() {
+        let state = state(
+            "2026-01-02 03:04:05 [INFO] - Connected\n\
+             2026-01-02 03:04:06 [WARNING] - Couldn't get master position\n\
+             2026-01-02 03:04:07 [ERROR] - Broken thing\n\
+             2026-01-02 03:04:08 [WARNING] - Couldn't get master position\n\
+             ** (mydumper:1): CRITICAL **: not this format\n\
+             2026-01-02 03:04:09 [CRITICAL] - Another\n",
+        );
+        assert!(!state.json);
+        assert_eq!(
+            state.problem_texts(),
+            ["Another", "Broken thing", "Couldn't get master position"]
+        );
+        assert_eq!(state.log_lines, 6);
+        assert!(RunState::default().problem_texts().is_empty());
+    }
+
+    #[test]
+    fn a_json_log_gives_its_problem_events_and_not_its_text_lines() {
+        let state = state(concat!(
+            r#"{"ts":"2026-11-27 16:51:50.1","level":"ERROR","event":"mysql_connect","status":"failed","message":"Error connection to database","fatal":true,"mysql_errno":"2002"}"#,
+            "\n2026-01-02 03:04:07 [ERROR] - not a JSON line\n",
+        ));
+        assert_eq!(
+            state.problem_texts(),
+            ["ERROR: Error connection to database (MySQL error 2002)"]
+        );
     }
 
     #[test]

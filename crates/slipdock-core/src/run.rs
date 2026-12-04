@@ -69,6 +69,9 @@ pub struct Outcome {
     pub output: Vec<String>,
     /// How many lines it printed in total, not counting empty ones.
     pub output_lines: usize,
+    /// What the whole log told by the end of the run (the part above the
+    /// tool output), without ignored errors. Boxed: it can be large.
+    pub state: Box<RunState>,
 }
 
 impl Outcome {
@@ -85,7 +88,7 @@ impl Outcome {
 
 #[derive(Debug)]
 pub enum Event {
-    /// Boxed: with its run state it is many times bigger than `Finished`.
+    /// Boxed, like the run state in `Finished`: both can be large.
     Progress(Box<Progress>),
     Finished(Outcome),
 }
@@ -162,6 +165,8 @@ pub fn start_with(
         let started = Instant::now();
         let mut signalled: Option<Instant> = None;
         let mut written = None;
+        // Kept as it was, in case the log has to be read again from the start.
+        let fresh = initial.clone();
         let mut state = initial;
         let mut log_reader = LogReader::raw(&log, 4 * 1024 * 1024);
         let mut tick = 0;
@@ -205,8 +210,22 @@ pub fn start_with(
             thread::sleep(TICK);
         };
 
+        // What the tool logged since the last read, up to its very end.
+        let rest = log_reader.finish(false);
+        if log_reader.skipped() {
+            // Part of a long log was passed over: read all of it once.
+            // `read_log` adds to a state, so it starts from a fresh one.
+            state = fresh;
+            state.read_log(&log);
+        } else {
+            state.take_text(&rest);
+        }
+
         let text = read_all(&mut output);
         append_tool_output(&log, &text);
+        // The state covers the whole log, so also what the tool printed:
+        // an `[ERROR]` line there is a problem the report lists.
+        state.take_text(&text);
         let lines: Vec<String> = text
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -223,6 +242,7 @@ pub fn start_with(
                 .collect(),
             output: lines.iter().take(OUTPUT_LINES).cloned().collect(),
             output_lines: lines.len(),
+            state: Box::new(state),
         }));
     });
 
@@ -235,19 +255,6 @@ fn read_all(file: &mut File) -> String {
         let _ = file.read_to_end(&mut bytes);
     }
     String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// The last `Progress X of Y` in myloader's log text: files restored and
-/// the total. (Its `part N of M` and `Tables X of Y` counters are left out:
-/// the first counts a queue, the second stays at 0 until the very end.)
-pub fn last_restore_progress(text: &str) -> Option<(usize, usize)> {
-    text.lines().rev().find_map(|line| {
-        let rest = line.split_once("Progress ")?.1;
-        let (done, rest) = rest.split_once(" of ")?;
-        let total: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        let (done, total) = (done.trim().parse().ok()?, total.parse().ok()?);
-        (total > 0 && done <= total).then_some((done, total))
-    })
 }
 
 /// The line in the log file above what the tool printed to its terminal.
@@ -299,37 +306,6 @@ pub fn tidy_line(line: &str) -> String {
         Some(format!("{level}: {message}"))
     };
     parsed().unwrap_or_else(|| line.to_string())
-}
-
-/// The distinct problems in a mydumper/myloader log, sorted: the text after
-/// `[ERROR] - `, `[WARNING] - ` or `[CRITICAL] - ` of each such line.
-///
-/// For a JSON log: the text of each event [`ToolEvent::is_problem`] picks.
-///
-/// [`ToolEvent::is_problem`]: tool_event::ToolEvent::is_problem
-pub fn log_problems(log: &Path, ignored_errors: &[String]) -> Vec<String> {
-    let text = fs::read(log).unwrap_or_default();
-    let text = String::from_utf8_lossy(&text);
-    let mut state = RunState::default().ignoring(ignored_errors);
-    state.read_log(log);
-    if state.json {
-        return state.problems.into_iter().map(|p| p.text).collect();
-    }
-    let mut problems: Vec<String> = text
-        .lines()
-        .filter_map(|line| {
-            ["[ERROR]", "[WARNING]", "[CRITICAL]"]
-                .iter()
-                .find_map(|level| {
-                    let at = line.find(level)?;
-                    let rest = &line[at + level.len()..];
-                    Some(rest.strip_prefix(" - ").unwrap_or(rest).to_string())
-                })
-        })
-        .collect();
-    problems.sort();
-    problems.dedup();
-    problems
 }
 
 /// How much of the end of a log is read to show its last lines. A log line
@@ -521,16 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn the_last_restore_progress_is_read_from_myloader_lines() {
-        let text = "2026-11-27 16:29:59 [INFO] - Thread 4: restoring db.t part 43 of 19 from db.t.00530.sql.zst | Progress 621 of 698. Tables 0 of 65 completed\n\
-                    2026-11-27 16:30:01 [INFO] - Thread 1: restoring db.a part 192 of 57 from db.a.00295.sql.zst | Progress 622 of 698. Tables 0 of 65 completed\n\
-                    2026-11-27 16:30:02 [INFO] - Thread 1: shutting down\n";
-        assert_eq!(last_restore_progress(text), Some((622, 698)));
-        assert_eq!(last_restore_progress("no progress here\n"), None);
-        assert_eq!(last_restore_progress(""), None);
-    }
-
-    #[test]
     fn a_successful_run_reports_progress_and_appends_output_to_the_log() {
         let temp = tempfile::tempdir().unwrap();
         let log = temp.path().join("run.log");
@@ -570,6 +536,63 @@ mod tests {
         assert!(last.json);
         assert_eq!(last.files, Some((12, 12)));
         assert_eq!(last.stage, Some(crate::tool_event::Stage::Done));
+    }
+
+    #[test]
+    fn what_the_tool_logs_just_before_it_exits_is_in_the_outcome() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("run.log");
+        // The watcher reads the log at its first tick and then once a
+        // second, so these lines come after its last read in the loop.
+        let tool = crate::job::testing::fake_tool(
+            &temp.path().join("bin"),
+            "tool",
+            &format!(
+                "sleep 0.3\nprintf '2026-01-02 03:04:05 [ERROR] - Late trouble\\n' >> {0}\n\
+                 printf '2026-01-02 03:04:06 [WARNING] - No newline' >> {0}\nexit 0",
+                log.display()
+            ),
+        );
+        let invocation = Invocation {
+            program: tool,
+            args: Vec::new(),
+            env: Vec::new(),
+        };
+        let running = start(&invocation, None, &log).unwrap();
+        let (outcome, progress) = wait(&running);
+        assert!(progress.iter().all(|p| p.state.text_problems.is_empty()));
+        assert_eq!(
+            outcome.state.problem_texts(),
+            ["Late trouble", "No newline"]
+        );
+    }
+
+    #[test]
+    fn a_long_log_is_read_again_whole_at_the_end() {
+        let temp = tempfile::tempdir().unwrap();
+        let log = temp.path().join("run.log");
+        // More than the watcher reads at once (4 MiB), between two of its
+        // reads: it passes over the start, so it reads the whole log again.
+        let script = format!(
+            "sleep 0.3; echo '2026-01-02 03:04:05 [ERROR] - At the start' >> {0}; \
+             head -c 5000000 /dev/zero | tr '\\0' 'x' >> {0}; echo >> {0}; \
+             echo 'Progress 3 of 4' >> {0}",
+            log.display()
+        );
+        let running = start_with(
+            &sh(&script),
+            None,
+            &log,
+            RunState::for_dump().ignoring(&["1".to_string()]),
+        )
+        .unwrap();
+        let (outcome, _) = wait(&running);
+        assert_eq!(outcome.state.problem_texts(), ["At the start"]);
+        assert_eq!(outcome.state.files, Some((3, 4)));
+        // The state it began from is kept, and nothing is counted twice.
+        assert!(outcome.state.dump);
+        assert_eq!(outcome.state.ignored_errors, ["1"]);
+        assert_eq!(outcome.state.log_lines, 3);
     }
 
     #[test]
@@ -642,27 +665,6 @@ mod tests {
             .err()
             .unwrap();
         assert!(error.to_string().starts_with("cannot start /no/such/tool"));
-    }
-
-    #[test]
-    fn log_problems_are_distinct_and_sorted() {
-        let temp = tempfile::tempdir().unwrap();
-        let log = temp.path().join("dump.log");
-        fs::write(
-            &log,
-            "2026-01-02 03:04:05 [INFO] - Connected\n\
-             2026-01-02 03:04:06 [WARNING] - Couldn't get master position\n\
-             2026-01-02 03:04:07 [ERROR] - Broken thing\n\
-             2026-01-02 03:04:08 [WARNING] - Couldn't get master position\n\
-             ** (mydumper:1): CRITICAL **: not this format\n\
-             2026-01-02 03:04:09 [CRITICAL] - Another\n",
-        )
-        .unwrap();
-        assert_eq!(
-            log_problems(&log, &[]),
-            ["Another", "Broken thing", "Couldn't get master position"]
-        );
-        assert!(log_problems(&temp.path().join("missing.log"), &[]).is_empty());
     }
 
     #[test]

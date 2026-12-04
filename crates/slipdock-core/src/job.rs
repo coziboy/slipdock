@@ -608,13 +608,6 @@ impl Prepared {
         }
     }
 
-    /// What the log of the finished run tells, without ignored errors.
-    fn log_state(&self) -> RunState {
-        let mut state = RunState::default().ignoring(&self.ignored_errors);
-        state.read_log(&self.log);
-        state
-    }
-
     fn show(&self, path: &Path) -> String {
         command::display_path(path, self.home.as_deref())
     }
@@ -624,7 +617,8 @@ impl Prepared {
         report::notice(&self.database, report)
     }
 
-    /// Judges a finished run.
+    /// Judges a finished run. What the log told is in `outcome.state`; the
+    /// log file is not read again.
     pub fn report(&self, outcome: &Outcome) -> Report {
         let mut lines = Vec::new();
         let code = outcome.exit_code();
@@ -643,9 +637,9 @@ impl Prepared {
         }
         let took = report::duration(outcome.elapsed);
         let success = match &self.kind {
-            Kind::Dump { out } => self.report_dump(&mut lines, out, code, &took),
+            Kind::Dump { out } => self.report_dump(&mut lines, out, outcome, &took),
             Kind::Load { target, tables, .. } => {
-                self.report_load(&mut lines, target, *tables, code, &took)
+                self.report_load(&mut lines, target, *tables, outcome, &took)
             }
         };
         Report { lines, success }
@@ -654,7 +648,14 @@ impl Prepared {
     /// A dump is judged by its `metadata` file, not by the exit code:
     /// mydumper writes that file last, and it can exit non-zero over warnings
     /// on a dump that is complete. Nothing is ever deleted.
-    fn report_dump(&self, lines: &mut Vec<Line>, out: &Path, code: i32, took: &str) -> bool {
+    fn report_dump(
+        &self,
+        lines: &mut Vec<Line>,
+        out: &Path,
+        outcome: &Outcome,
+        took: &str,
+    ) -> bool {
+        let code = outcome.exit_code();
         if !dumps::is_complete(out) {
             lines.push(Line::Fail(format!(
                 "Dump did not finish (exit {code}) after {took}"
@@ -664,8 +665,8 @@ impl Prepared {
             return false;
         }
         let size = dumps::human_size(dumps::dir_size(out));
-        let state = self.log_state();
-        let files = state
+        let files = outcome
+            .state
             .summary
             .as_ref()
             .map(|summary| format!(" · {} files", summary.files))
@@ -688,7 +689,7 @@ impl Prepared {
             lines.push(Line::Warn(format!(
                 "mydumper exited with {code}, but the dump is complete. It reported:"
             )));
-            let problems = run::log_problems(&self.log, &self.ignored_errors);
+            let problems = outcome.state.problem_texts();
             if !problems.is_empty() {
                 lines.extend(problems.into_iter().map(|p| Line::Text(format!("  {p}"))));
             } else if self.level < 2 {
@@ -714,10 +715,11 @@ impl Prepared {
         lines: &mut Vec<Line>,
         target: &str,
         tables: usize,
-        code: i32,
+        outcome: &Outcome,
         took: &str,
     ) -> bool {
-        let state = self.log_state();
+        let code = outcome.exit_code();
+        let state = &outcome.state;
         if code == 0 {
             let mut note = format!("{took} · {tables} tables into {target}");
             if let Some(summary) = &state.summary {
@@ -731,17 +733,18 @@ impl Prepared {
                 note: Some(note),
             });
             lines.push(Line::row("Log", self.show(&self.log)));
-            tool_findings(lines, &state, "myloader");
+            tool_findings(lines, state, "myloader");
             return true;
         }
         lines.push(Line::Fail(format!(
             "Load failed (exit {code}) after {took}"
         )));
         lines.push(Line::row("Log", self.show(&self.log)));
-        tool_findings(lines, &state, "myloader");
+        tool_findings(lines, state, "myloader");
         // myloader, like mydumper, can exit 1 over problems it only logs as
-        // warnings; below level 2 those are not recorded anywhere.
-        let log_is_empty = fs::metadata(&self.log).map_or(true, |meta| meta.len() == 0);
+        // warnings; below level 2 those are not recorded anywhere. The log
+        // is empty when the tool logged nothing and printed nothing.
+        let log_is_empty = state.log_lines == 0 && outcome.output_lines == 0;
         if log_is_empty && self.level < 2 {
             for text in [
                 format!(
@@ -1619,6 +1622,62 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
             text.contains(
                 "myloader reported:\n✗ ERROR: Error connection to database (MySQL error 2002)"
             ),
+            "{text}"
+        );
+    }
+
+    /// An outcome as the watcher sends it, with `state` as what the log told.
+    fn outcome_with(code: i32, state: RunState) -> Outcome {
+        Outcome {
+            code: Some(code),
+            interrupted: false,
+            elapsed: Duration::ZERO,
+            output_head: Vec::new(),
+            output: Vec::new(),
+            output_lines: 0,
+            state: Box::new(state),
+        }
+    }
+
+    #[test]
+    fn the_report_takes_the_problems_from_the_outcome_not_the_log_file() {
+        let s = setup(PROFILE);
+        let dir = s.ctx.home.as_ref().unwrap().join("dumps/d");
+        dump_fixture(&dir, true);
+        let prepared = plan_load(&s.ctx, load_options(&dir))
+            .unwrap()
+            .prepare(&s.ctx, TS)
+            .unwrap();
+        assert!(!prepared.log.exists());
+        let mut state = RunState::default();
+        state.take_line(r#"{"ts":"2026-11-27 16:51:50.1","level":"ERROR","event":"mysql_connect","status":"failed","message":"Error connection to database","fatal":true,"mysql_errno":"2002"}"#);
+        let text = prepared.report(&outcome_with(1, state)).plain();
+        assert!(
+            text.contains(
+                "myloader reported:\n✗ ERROR: Error connection to database (MySQL error 2002)"
+            ),
+            "{text}"
+        );
+
+        // A complete dump with a non-zero exit, and a text log.
+        let options = DumpOptions {
+            dry_run: false,
+            ..dump_options()
+        };
+        let prepared = plan_dump(&s.ctx, options, TS)
+            .unwrap()
+            .prepare(&s.ctx)
+            .unwrap();
+        let Kind::Dump { out } = &prepared.kind else {
+            unreachable!()
+        };
+        dump_fixture(out, true);
+        assert!(!prepared.log.exists());
+        let mut state = RunState::for_dump();
+        state.take_line("2026-01-02 03:04:06 [WARNING] - Couldn't get master position");
+        let text = prepared.report(&outcome_with(1, state)).plain();
+        assert!(
+            text.contains("It reported:\n    Couldn't get master position"),
             "{text}"
         );
     }
