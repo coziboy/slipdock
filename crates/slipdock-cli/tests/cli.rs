@@ -647,6 +647,25 @@ fn app_without_the_app_installed_says_so() {
 
 #[test]
 fn ctrl_c_stops_the_tool_reports_it_and_removes_the_temporary_file() {
+    interrupt_a_dump("-INT");
+}
+
+/// A closed terminal sends SIGHUP. The temporary file may hold a keychain
+/// password, so it is removed then too.
+#[test]
+fn a_closed_terminal_stops_the_tool_and_removes_the_temporary_file() {
+    interrupt_a_dump("-HUP");
+}
+
+/// Ctrl-\ sends SIGQUIT, which would otherwise end slipdock at once.
+#[test]
+fn ctrl_backslash_stops_the_tool_and_removes_the_temporary_file() {
+    interrupt_a_dump("-QUIT");
+}
+
+/// Starts a dump, sends `signal` to its process group once the run has
+/// started, and checks the report and the temporary defaults file.
+fn interrupt_a_dump(signal: &str) {
     use std::os::unix::process::CommandExt;
     use std::process::{Command as Process, Stdio};
 
@@ -697,7 +716,7 @@ fn ctrl_c_stops_the_tool_reports_it_and_removes_the_temporary_file() {
     let group = format!("-{}", child.id());
     assert!(
         Process::new("kill")
-            .args(["-INT", "--", &group])
+            .args([signal, "--", &group])
             .status()
             .unwrap()
             .success()
