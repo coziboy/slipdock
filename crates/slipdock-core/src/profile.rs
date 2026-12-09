@@ -9,6 +9,7 @@
 //! a map and write the map back; it keeps every line as it is and changes
 //! only the one line it is asked to change.
 
+use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -44,11 +45,30 @@ impl Document {
         key_value(&self.lines[index]).map(|(_, value)| value)
     }
 
+    /// The value of `key` in `[client]` as the MySQL client library reads
+    /// it: up to an unquoted `#`, without the quotes around it and with its
+    /// escapes undone (see [`client_value`]). A front end shows this, not
+    /// the text of the line, so a value written before it was quoted shows
+    /// as the library cuts it.
+    pub fn client_get(&self, key: &str) -> Option<String> {
+        self.get(CLIENT, key).map(read_client_value)
+    }
+
     /// Sets `key = value` in `[section]`. An existing line is changed in
     /// place; otherwise the line is added at the end of the section, and the
     /// section itself is added at the end of the file if it is missing.
+    ///
+    /// A value in `[client]` is quoted when it needs to be (see
+    /// [`client_value`]), so a password is read back as it was typed.
     pub fn set(&mut self, section: &str, key: &str, value: &str) -> Result<()> {
-        check_value(key, value)?;
+        check_single_line(key, value)?;
+        let value = if section == CLIENT {
+            // Quoted where needed, so " #" is part of the value there.
+            client_value(value)
+        } else {
+            check_no_comment(key, value)?;
+            Cow::Borrowed(value)
+        };
         if let Some(index) = self.find_key(section, key) {
             // Keep the text up to "=" so hand-aligned files stay aligned.
             let line = &self.lines[index];
@@ -130,14 +150,23 @@ fn key_value(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
-/// mydumper reads `value  # note` as the value "value  # note". A comment at
-/// the end of a line is therefore always a mistake, and we refuse to write one.
-fn check_value(key: &str, value: &str) -> Result<()> {
+/// The section read by the MySQL client library, not by mydumper's own
+/// parser (see [`client_value`]).
+const CLIENT: &str = "client";
+
+fn check_single_line(key: &str, value: &str) -> Result<()> {
     if value.contains('\n') || value.contains('\r') {
         return Err(Error::msg(format!(
             "{key}: the value must be a single line"
         )));
     }
+    Ok(())
+}
+
+/// mydumper reads `value  # note` as the value "value  # note". A comment at
+/// the end of a line is therefore always a mistake, and we refuse to write
+/// one outside `[client]`.
+fn check_no_comment(key: &str, value: &str) -> Result<()> {
     let has_comment = value
         .char_indices()
         .any(|(i, c)| c == '#' && value[..i].ends_with([' ', '\t']));
@@ -149,6 +178,81 @@ fn check_value(key: &str, value: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A value as it must be written under `[client]` to be read back as it is.
+///
+/// mydumper, myloader and the mysql client leave `[client]` to the MySQL or
+/// MariaDB client library, which reads a value its own way: it ends the
+/// value at `#` (libmysqlclient), drops the quotes around it, turns `\\`,
+/// `\n` and the like into other characters, and trims spaces at either end.
+/// So `p#ss` would be read as `p`. libmysqlclient also trims with a latin1
+/// table, where byte 0xA0 is a space, and many UTF-8 characters end in that
+/// byte: `voilà` would be read as `voil` and half of `à`. A value with any of
+/// those characters, or with any character outside ASCII, is written in
+/// double quotes, with `\` and `"` escaped; any other value is written as it
+/// is.
+pub fn client_value(value: &str) -> Cow<'_, str> {
+    let needs_quotes = !value.is_ascii()
+        || value.contains(['#', '\\', '"', '\''])
+        || value.starts_with(char::is_whitespace)
+        || value.ends_with(char::is_whitespace);
+    if !needs_quotes {
+        return Cow::Borrowed(value);
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    Cow::Owned(format!("\"{escaped}\""))
+}
+
+/// The other way: a value of `[client]` as libmysqlclient reads it. It ends
+/// at a `#` outside quotes, the quotes around it are dropped and the escapes
+/// it knows are undone.
+fn read_client_value(raw: &str) -> String {
+    let raw = without_end_comment(raw).trim();
+    let unquoted = match raw.as_bytes() {
+        [first @ (b'"' | b'\''), .., last] if last == first => &raw[1..raw.len() - 1],
+        _ => raw,
+    };
+    let mut value = String::with_capacity(unquoted.len());
+    let mut chars = unquoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            value.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => value.push('\n'),
+            Some('t') => value.push('\t'),
+            Some('r') => value.push('\r'),
+            Some('b') => value.push('\u{8}'),
+            Some('s') => value.push(' '),
+            Some(c @ ('"' | '\'' | '\\')) => value.push(c),
+            // An escape the library does not know keeps its backslash.
+            Some(c) => {
+                value.push('\\');
+                value.push(c);
+            }
+            None => value.push('\\'),
+        }
+    }
+    value
+}
+
+/// The value up to its first `#` outside quotes, as libmysqlclient cuts it.
+/// Inside quotes, a backslash keeps the next character from ending them.
+fn without_end_comment(raw: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, c) in raw.char_indices() {
+        match (quote, c) {
+            (None, '#') => return &raw[..index],
+            (None, '"' | '\'') => quote = Some(c),
+            (Some(open), _) if c == open && !escaped => quote = None,
+            _ => {}
+        }
+        escaped = quote.is_some() && c == '\\' && !escaped;
+    }
+    raw
 }
 
 // --- Profile: a named document ------------------------------------------------
@@ -477,19 +581,81 @@ dump-dir = ~/dumps
     #[test]
     fn set_refuses_a_comment_at_the_end_of_the_line() {
         let mut doc = Document::parse(SAMPLE);
-        let error = doc.set("client", "port", "3306  # default").unwrap_err();
+        let error = doc.set("mydumper", "threads", "4  # default").unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("no comments at the end of a line")
         );
-        // A '#' inside a value (a password, say) is fine.
+        // A '#' inside a value (a password, say) is fine; it is quoted.
         doc.set("client", "password", "p#ss").unwrap();
         assert_eq!(
-            doc.to_text().matches("3306").count(),
-            1,
+            doc.to_text().matches("default").count(),
+            0,
             "nothing was written"
         );
+    }
+
+    #[test]
+    fn a_client_value_the_library_would_misread_is_quoted() {
+        // What the client library would read without the quotes is in the
+        // comment: libmysqlclient ends a value at '#', and every reader drops
+        // quotes around it, undoes escapes and trims spaces.
+        for (typed, written) in [
+            ("s3cret", "s3cret"),
+            ("a=b;c", "a=b;c"),
+            ("p#ss", r#""p#ss""#),                  // p
+            (r#""quoted""#, r#""\"quoted\"""#),     // quoted
+            (r"x\ny", r#""x\\ny""#),                // x, newline, y
+            (r"back\\slash", r#""back\\\\slash""#), // back\slash
+            ("it's", r#""it's""#),
+            (" spaced ", r#"" spaced ""#), // spaced
+            ("ab #cd", r#""ab #cd""#),     // ab
+            ("voilà", r#""voilà""#),       // voil and the first byte of à
+        ] {
+            let mut doc = Document::parse("[client]\nuser = u\n");
+            doc.set("client", "password", typed).unwrap();
+            assert_eq!(
+                doc.to_text(),
+                format!("[client]\nuser = u\npassword = {written}\n"),
+                "{typed}"
+            );
+            assert_eq!(doc.client_get("password").as_deref(), Some(typed));
+        }
+    }
+
+    #[test]
+    fn values_outside_client_are_never_quoted() {
+        // mydumper reads its own sections with GLib, which keeps quotes.
+        let mut doc = Document::parse("");
+        doc.set("mydumper", "where", "a = 'b'").unwrap();
+        doc.set(SECTION, "dump-dir", "/dumps/it's").unwrap();
+        assert_eq!(
+            doc.to_text(),
+            "[mydumper]\nwhere = a = 'b'\n\n[slipdock]\ndump-dir = /dumps/it's\n"
+        );
+    }
+
+    #[test]
+    fn client_get_reads_a_hand_written_value_like_the_library() {
+        let doc = Document::parse(
+            "[client]\nhost = db.example.test\npassword = 'p#ss'\nuser = \"a\\sb\"\n",
+        );
+        assert_eq!(doc.client_get("host").as_deref(), Some("db.example.test"));
+        assert_eq!(doc.client_get("password").as_deref(), Some("p#ss"));
+        assert_eq!(doc.client_get("user").as_deref(), Some("a b"));
+        assert_eq!(doc.client_get("port"), None);
+    }
+
+    #[test]
+    fn client_get_ends_an_unquoted_value_at_hash_like_libmysqlclient() {
+        // A profile written before values were quoted: the library reads
+        // `a=b`, and the form must show that, not the text of the line.
+        let doc = Document::parse(SAMPLE);
+        assert_eq!(doc.get("client", "password"), Some("a=b#c"));
+        assert_eq!(doc.client_get("password").as_deref(), Some("a=b"));
+        let doc = Document::parse("[client]\npassword = \"x\\\"#y\" # note\n");
+        assert_eq!(doc.client_get("password").as_deref(), Some("x\"#y"));
     }
 
     #[test]

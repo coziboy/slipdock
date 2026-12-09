@@ -1178,6 +1178,37 @@ fn the_profile_form_knows_its_unsaved_changes(cx: &mut TestAppContext) {
     assert!(file.contains("other.example.test"), "{file}");
 }
 
+/// A password the client library would misread is quoted in the file, and
+/// the form shows it as it was typed, not as it is written.
+#[gpui_kit::test]
+fn a_password_with_a_hash_is_saved_quoted_and_shown_as_typed(cx: &mut TestAppContext) {
+    let (_temp, root) = temp_root();
+    let (shell, mut cx) = open(cx, sandbox(&root));
+    let profiles = shell.read_with(&cx, |shell, _| shell.profiles.clone());
+
+    cx.update(|window, cx| {
+        profiles.update(cx, |view, cx| {
+            view.password
+                .update(cx, |input, cx| input.set_value("p#ss \"x\"", window, cx));
+            view.save(window, cx);
+        })
+    });
+    let file = fs::read_to_string(root.join("config/profiles/example.cnf")).unwrap();
+    assert!(file.contains(r#"password = "p#ss \"x\"""#), "{file}");
+
+    cx.update(|window, cx| profiles.update(cx, |view, cx| view.select("example", window, cx)));
+    assert_eq!(
+        profiles.read_with(&cx, |view, cx| view.password.read(cx).value().to_string()),
+        "p#ss \"x\""
+    );
+    let ctx = cx.read(crate::state::core);
+    let profile = ctx.profile("example").unwrap();
+    assert!(
+        !profiles.read_with(&cx, |view, cx| view.has_changes(&profile, cx)),
+        "the form and the file agree"
+    );
+}
+
 /// The colour field of the Profiles screen shows the band of the profile in
 /// the form. A colour chosen on its wheel is the band at once, without
 /// "Save", and stays the band when bands are given out again. It is the
