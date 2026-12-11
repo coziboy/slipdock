@@ -300,8 +300,11 @@ impl Profile {
             .map_err(Error::io_at("cannot write", &self.path))
     }
 
-    fn client(&self, key: &str) -> &str {
-        self.doc.get("client", key).unwrap_or("")
+    /// A value of `[client]` as the client library reads it, so every
+    /// place that shows it shows what the connection uses, not the quotes
+    /// and escapes of the file.
+    fn client(&self, key: &str) -> String {
+        self.doc.client_get(key).unwrap_or_default()
     }
 
     /// `user@host:port`, for headers and lists.
@@ -314,7 +317,7 @@ impl Profile {
         )
     }
 
-    pub fn host(&self) -> &str {
+    pub fn host(&self) -> String {
         self.client("host")
     }
 
@@ -702,6 +705,20 @@ dump-dir = ~/dumps
             assert_eq!(profile.tls_verify_off(), off, "tls-verify = {value}");
         }
         assert!(!profile_from("[client]\n").tls_verify_off());
+    }
+
+    #[test]
+    fn target_and_host_show_a_quoted_value_as_the_library_reads_it() {
+        let mut profile = profile_from("[client]\nport = 3306\n");
+        profile.doc.set("client", "user", "rené \"o\"").unwrap();
+        profile
+            .doc
+            .set("client", "host", "db.example.test")
+            .unwrap();
+        assert!(profile.doc.to_text().contains(r#"user = "rené \"o\"""#));
+        assert_eq!(profile.target(), r#"rené "o"@db.example.test:3306"#);
+        let profile = profile_from("[client]\nhost = 'db.example.test' # office\n");
+        assert_eq!(profile.host(), "db.example.test");
     }
 
     #[test]
