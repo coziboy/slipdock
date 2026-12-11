@@ -1178,6 +1178,81 @@ fn the_profile_form_knows_its_unsaved_changes(cx: &mut TestAppContext) {
     assert!(file.contains("other.example.test"), "{file}");
 }
 
+/// A password the client library would misread is quoted in the file, and
+/// the form shows it as it was typed, not as it is written.
+#[gpui_kit::test]
+fn a_password_with_a_hash_is_saved_quoted_and_shown_as_typed(cx: &mut TestAppContext) {
+    let (_temp, root) = temp_root();
+    let (shell, mut cx) = open(cx, sandbox(&root));
+    let profiles = shell.read_with(&cx, |shell, _| shell.profiles.clone());
+
+    cx.update(|window, cx| {
+        profiles.update(cx, |view, cx| {
+            view.password
+                .update(cx, |input, cx| input.set_value("p#ss \"x\"", window, cx));
+            view.save(window, cx);
+        })
+    });
+    let file = fs::read_to_string(root.join("config/profiles/example.cnf")).unwrap();
+    assert!(file.contains(r#"password = "p#ss \"x\"""#), "{file}");
+
+    cx.update(|window, cx| profiles.update(cx, |view, cx| view.select("example", window, cx)));
+    assert_eq!(
+        profiles.read_with(&cx, |view, cx| view.password.read(cx).value().to_string()),
+        "p#ss \"x\""
+    );
+    let ctx = cx.read(crate::state::core);
+    let profile = ctx.profile("example").unwrap();
+    assert!(
+        !profiles.read_with(&cx, |view, cx| view.has_changes(&profile, cx)),
+        "the form and the file agree"
+    );
+}
+
+/// A password saved unquoted by an older version, `a=b#c`, is read by the
+/// client library as `a=b`. The form shows `a=b` with a warning that asks
+/// for the password again; once it is saved, quoted, the warning goes.
+#[gpui_kit::test]
+fn a_password_cut_at_a_hash_is_pointed_out_until_it_is_saved_again(cx: &mut TestAppContext) {
+    let (_temp, root) = temp_root();
+    let context = sandbox(&root);
+    let file = root.join("config/profiles/example.cnf");
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        text.replace("password = example-password", "password = a=b#c"),
+    )
+    .unwrap();
+    let (shell, mut cx) = open(cx, context);
+    cx.update(|_, cx| shell.update(cx, |shell, cx| shell.show(Screen::Profiles, cx)));
+    let profiles = shell.read_with(&cx, |shell, _| shell.profiles.clone());
+    let draw = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        cx.update(|window, cx| window.render_frame(cx));
+    };
+    draw(&mut cx);
+    assert_eq!(
+        profiles.read_with(&cx, |view, cx| view.password.read(cx).value().to_string()),
+        "a=b"
+    );
+    assert!(
+        cx.debug_bounds("password-cut").is_some(),
+        "the warning is shown"
+    );
+
+    cx.update(|window, cx| {
+        profiles.update(cx, |view, cx| {
+            view.password
+                .update(cx, |input, cx| input.set_value("a=b#c", window, cx));
+            view.save(window, cx);
+        })
+    });
+    draw(&mut cx);
+    let saved = fs::read_to_string(&file).unwrap();
+    assert!(saved.contains(r#"password = "a=b#c""#), "{saved}");
+    assert_eq!(cx.debug_bounds("password-cut"), None, "saved: no warning");
+}
+
 /// The colour field of the Profiles screen shows the band of the profile in
 /// the form. A colour chosen on its wheel is the band at once, without
 /// "Save", and stays the band when bands are given out again. It is the

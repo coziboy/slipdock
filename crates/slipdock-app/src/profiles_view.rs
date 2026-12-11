@@ -38,7 +38,7 @@ pub struct ProfilesView {
     pub(crate) host: Entity<InputState>,
     port: Entity<InputState>,
     user: Entity<InputState>,
-    password: Entity<InputState>,
+    pub(crate) password: Entity<InputState>,
     pub(crate) dump_dir: Entity<InputState>,
     /// The database the dump screen starts with; empty = none.
     pub(crate) database: Entity<InputState>,
@@ -152,17 +152,20 @@ impl ProfilesView {
         let differs = |input: &Entity<InputState>, section: &str, key: &str| {
             input.read(cx).value().trim() != profile.doc.get(section, key).unwrap_or("")
         };
+        let client_differs = |input: &Entity<InputState>, key: &str| {
+            input.read(cx).value().trim() != profile.doc.client_get(key).unwrap_or_default()
+        };
         let was_keychain = profile.password_store() == PasswordStore::Keychain;
         let password = self.password.read(cx).value();
         // The field of a keychain profile is empty until a new one is typed.
         let password_differs = if was_keychain {
             !password.is_empty()
         } else {
-            password.as_ref() != profile.doc.get("client", "password").unwrap_or("")
+            *password != profile.doc.client_get("password").unwrap_or_default()
         };
-        differs(&self.host, "client", "host")
-            || differs(&self.port, "client", "port")
-            || differs(&self.user, "client", "user")
+        client_differs(&self.host, "host")
+            || client_differs(&self.port, "port")
+            || client_differs(&self.user, "user")
             || differs(&self.dump_dir, SECTION, "dump-dir")
             || differs(&self.database, SECTION, "database")
             || password_differs
@@ -177,11 +180,12 @@ impl ProfilesView {
         };
         let get =
             |section: &str, key: &str| profile.doc.get(section, key).unwrap_or("").to_string();
+        let client = |key: &str| profile.doc.client_get(key).unwrap_or_default();
         let values = [
-            (&self.host, get("client", "host")),
-            (&self.port, get("client", "port")),
-            (&self.user, get("client", "user")),
-            (&self.password, get("client", "password")),
+            (&self.host, client("host")),
+            (&self.port, client("port")),
+            (&self.user, client("user")),
+            (&self.password, client("password")),
             (&self.dump_dir, get(SECTION, "dump-dir")),
             (&self.database, get(SECTION, "database")),
         ];
@@ -636,6 +640,10 @@ impl ProfilesView {
         } else {
             "Kept in the profile file (readable only by you)."
         };
+        // A password saved unquoted by an older Slipdock, such as `a=b#c`:
+        // the client library reads it only up to the `#`, and so does the
+        // field above.
+        let password_cut = profile.doc.client_cut_at_hash("password");
         // A group of fields under a small title, set off by a line.
         let group = |title: &'static str, cx: &App| {
             v_flex()
@@ -707,6 +715,18 @@ impl ProfilesView {
                         v_flex()
                             .gap_2()
                             .child(Input::new(&self.password).mask_toggle())
+                            .when(password_cut, |this| {
+                                this.child(
+                                    div().debug_selector(|| "password-cut".into()).child(
+                                        widgets::notice(
+                                            Tone::Warning,
+                                            "The saved password is cut at #, so only the part \
+                                             shown is used. Type it again and save.",
+                                            cx,
+                                        ),
+                                    ),
+                                )
+                            })
                             .child(widgets::hint(password_hint, cx))
                             .child(
                                 Checkbox::new("keychain")

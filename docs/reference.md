@@ -38,6 +38,15 @@ Config folder: `$SLIPDOCK_CONFIG_DIR`, else `$XDG_CONFIG_HOME/slipdock`, else
   Slipdock changes single lines and keeps your comments and any keys it does
   not know. Do not put a comment at the end of a line: mydumper reads
   `value  # note` as the value.
+
+  A value under `[client]` that holds `#`, a quote, a backslash or a
+  character outside ASCII, or that starts or ends with a space, is written in
+  double quotes, with `\` and `"` escaped. Without them the MySQL client
+  library would read `p#ss` as `p`, and `voilà` as `voil` and half of the
+  `à`. Quote such a password the same way when you write it by hand. The
+  app's profile form shows a value as the library reads it, so an unquoted
+  `p#ss` written earlier shows as `p`, with a warning: type the password
+  again and save.
 - `settings.toml`: a fixed path per tool, when you set one, and the colour
   band the app shows each profile with (`[bands]`, as `name = "#RRGGBB"`).
   The app gives a new profile one of six colours; choose another on the
