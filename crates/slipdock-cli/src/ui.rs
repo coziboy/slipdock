@@ -65,21 +65,28 @@ fn styled(line: &Line) -> String {
     }
 }
 
+// The report and the progress line are written with the errors dropped,
+// not with `println!`, which panics when the write fails. After a closed
+// terminal (SIGHUP) or a closed pipe nobody is left to read them, and the
+// run should still end with its own exit code.
+
 pub fn print_lines(lines: &[Line]) {
+    let mut out = anstream::stdout().lock();
     for line in lines {
-        anstream::println!("{}", styled(line));
+        let _ = writeln!(out, "{}", styled(line));
     }
 }
 
 /// For a failed run: the whole report goes to stderr.
 pub fn print_lines_err(lines: &[Line]) {
+    let mut err = anstream::stderr().lock();
     for line in lines {
-        anstream::eprintln!("{}", styled(line));
+        let _ = writeln!(err, "{}", styled(line));
     }
 }
 
 pub fn warn(text: &str) {
-    anstream::eprintln!("{} {text}", paint(YELLOW, "!"));
+    let _ = writeln!(anstream::stderr(), "{} {text}", paint(YELLOW, "!"));
 }
 
 pub fn is_interactive() -> bool {
@@ -110,19 +117,22 @@ impl ProgressLine {
             return;
         }
         // "\r" goes back to the start of the line, "\x1b[K" clears it.
-        anstream::print!(
+        let mut out = anstream::stdout().lock();
+        let _ = write!(
+            out,
             "\r\x1b[K  {} {label} {elapsed}{}",
             paint(CYAN, FRAMES[self.frame % FRAMES.len()]),
             dim(detail)
         );
-        let _ = io::stdout().flush();
+        let _ = out.flush();
         self.frame += 1;
     }
 
     pub fn clear(&self) {
         if self.enabled {
-            anstream::print!("\r\x1b[K");
-            let _ = io::stdout().flush();
+            let mut out = anstream::stdout().lock();
+            let _ = write!(out, "\r\x1b[K");
+            let _ = out.flush();
         }
     }
 }

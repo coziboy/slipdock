@@ -12,6 +12,8 @@ mod commands;
 mod guided;
 mod ui;
 
+use std::io::Write;
+
 use clap::{CommandFactory, Parser};
 use slipdock_core::Result;
 use slipdock_core::job::Context;
@@ -33,7 +35,8 @@ fn main() {
     let code = match run(cli) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("slipdock: {error}");
+            // Ignored when it fails, like the report: stderr may be gone.
+            let _ = writeln!(std::io::stderr(), "slipdock: {error}");
             1
         }
     };

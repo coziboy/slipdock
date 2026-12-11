@@ -647,25 +647,44 @@ fn app_without_the_app_installed_says_so() {
 
 #[test]
 fn ctrl_c_stops_the_tool_reports_it_and_removes_the_temporary_file() {
-    interrupt_a_dump("-INT");
+    interrupt_a_dump("-INT", Output::Pipes);
 }
 
 /// A closed terminal sends SIGHUP. The temporary file may hold a keychain
 /// password, so it is removed then too.
 #[test]
 fn a_closed_terminal_stops_the_tool_and_removes_the_temporary_file() {
-    interrupt_a_dump("-HUP");
+    interrupt_a_dump("-HUP", Output::Pipes);
 }
 
 /// Ctrl-\ sends SIGQUIT, which would otherwise end slipdock at once.
 #[test]
 fn ctrl_backslash_stops_the_tool_and_removes_the_temporary_file() {
-    interrupt_a_dump("-QUIT");
+    interrupt_a_dump("-QUIT", Output::Pipes);
+}
+
+/// A closed terminal window takes stdout and stderr with it: every write
+/// to them fails with an I/O error, so the final report cannot be shown.
+/// The failed write is ignored: no panic, the usual exit code, and the
+/// temporary file is removed.
+#[test]
+fn a_closed_terminal_window_with_the_report_unwritable_removes_the_temporary_file() {
+    interrupt_a_dump("-HUP", Output::HungUpTerminal);
+}
+
+/// Where stdout and stderr go.
+#[derive(PartialEq)]
+enum Output {
+    /// Pipes that the test reads to the end.
+    Pipes,
+    /// A pseudo-terminal whose other side is closed just before the
+    /// signal, like a terminal window. Writes to it then fail with EIO.
+    HungUpTerminal,
 }
 
 /// Starts a dump, sends `signal` to its process group once the run has
 /// started, and checks the report and the temporary defaults file.
-fn interrupt_a_dump(signal: &str) {
+fn interrupt_a_dump(signal: &str, output: Output) {
     use std::os::unix::process::CommandExt;
     use std::process::{Command as Process, Stdio};
 
@@ -676,18 +695,42 @@ fn interrupt_a_dump(signal: &str) {
 
     // Its own process group, like a command started from a shell: Ctrl-C
     // goes to slipdock and to the tool at the same moment.
-    let child = Process::new(env!("CARGO_BIN_EXE_slipdock"))
+    let mut command = Process::new(env!("CARGO_BIN_EXE_slipdock"));
+    command
         .args(["dump", "example", "example_db", "--log-level", "2"])
         .env_clear()
         .env("SLIPDOCK_CONFIG_DIR", sandbox.config())
         .env("HOME", &sandbox.root)
         .env("PATH", "/usr/bin:/bin")
         .env("TMPDIR", &tmp)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0)
-        .spawn()
-        .unwrap();
+        .process_group(0);
+    // The terminal side the test holds; closing it hangs the terminal up.
+    let mut terminal = None;
+    match output {
+        Output::Pipes => {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        Output::HungUpTerminal => {
+            use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+            let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+            // Kept out of slipdock, or its own copy would hold the
+            // terminal open after the test closes it.
+            rustix::io::fcntl_setfd(&controller, rustix::io::FdFlags::CLOEXEC).unwrap();
+            grantpt(&controller).unwrap();
+            unlockpt(&controller).unwrap();
+            let name = ptsname(&controller, Vec::new()).unwrap();
+            let screen = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(name.to_str().unwrap())
+                .unwrap();
+            command.stdout(screen.try_clone().unwrap()).stderr(screen);
+            terminal = Some(controller);
+        }
+    }
+    let child = command.spawn().unwrap();
+    // The test keeps no copy of the terminal's slipdock side.
+    drop(command);
 
     // Wait until the temporary defaults file exists: the run has started.
     let temp_files = || {
@@ -713,6 +756,8 @@ fn interrupt_a_dump(signal: &str) {
     );
     std::thread::sleep(std::time::Duration::from_millis(300));
 
+    // Closing the window: the terminal goes away first, then the signal.
+    drop(terminal);
     let group = format!("-{}", child.id());
     assert!(
         Process::new("kill")
@@ -721,11 +766,14 @@ fn interrupt_a_dump(signal: &str) {
             .unwrap()
             .success()
     );
-    let output = child.wait_with_output().unwrap();
+    let result = child.wait_with_output().unwrap();
 
-    let err = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(130), "{err}");
-    assert!(err.contains("! Interrupted."), "{err}");
-    assert!(err.contains("✗ Dump did not finish (exit 130)"), "{err}");
+    let err = String::from_utf8_lossy(&result.stderr);
+    // 130, not 101: a report that could not be written did not panic.
+    assert_eq!(result.status.code(), Some(130), "{err}");
+    if output == Output::Pipes {
+        assert!(err.contains("! Interrupted."), "{err}");
+        assert!(err.contains("✗ Dump did not finish (exit 130)"), "{err}");
+    }
     assert_eq!(temp_files(), 0, "the temporary defaults file is removed");
 }

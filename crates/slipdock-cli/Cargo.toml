@@ -22,4 +22,6 @@ slipdock-core.workspace = true
 [dev-dependencies]
 assert_cmd.workspace = true
 predicates.workspace = true
+# A pseudo-terminal for the test of a closed terminal window.
+rustix = { workspace = true, features = ["pty"] }
 tempfile.workspace = true

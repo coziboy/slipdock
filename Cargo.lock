@@ -6971,6 +6971,7 @@ dependencies = [
  "clap_complete",
  "predicates",
  "rpassword",
+ "rustix",
  "signal-hook",
  "slipdock-core",
  "tempfile",
