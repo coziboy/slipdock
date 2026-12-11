@@ -175,8 +175,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-No workflow runs these for you (the only one builds the release), so these
-three are the whole check. All of them must pass.
+These three are the whole check, and all of them must pass. The `ci`
+workflow (`.github/workflows/ci.yml`) runs the same three on macOS for every
+pull request and every push to `main`, but run them before you commit anyway.
 
 Commit messages follow [Conventional Commits](https://www.conventionalcommits.org)
 with the area as scope: `feat(app): ...`, `fix(cli): ...`, `test(core): ...`.
