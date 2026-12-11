@@ -640,6 +640,10 @@ impl ProfilesView {
         } else {
             "Kept in the profile file (readable only by you)."
         };
+        // A password saved unquoted by an older Slipdock, such as `a=b#c`:
+        // the client library reads it only up to the `#`, and so does the
+        // field above.
+        let password_cut = profile.doc.client_cut_at_hash("password");
         // A group of fields under a small title, set off by a line.
         let group = |title: &'static str, cx: &App| {
             v_flex()
@@ -711,6 +715,18 @@ impl ProfilesView {
                         v_flex()
                             .gap_2()
                             .child(Input::new(&self.password).mask_toggle())
+                            .when(password_cut, |this| {
+                                this.child(
+                                    div().debug_selector(|| "password-cut".into()).child(
+                                        widgets::notice(
+                                            Tone::Warning,
+                                            "The saved password is cut at #, so only the part \
+                                             shown is used. Type it again and save.",
+                                            cx,
+                                        ),
+                                    ),
+                                )
+                            })
                             .child(widgets::hint(password_hint, cx))
                             .child(
                                 Checkbox::new("keychain")

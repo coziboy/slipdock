@@ -54,6 +54,18 @@ impl Document {
         self.get(CLIENT, key).map(read_client_value)
     }
 
+    /// True when the client library cuts the value of `key` in `[client]`
+    /// at a `#` that belongs to it: an unquoted `#` right after another
+    /// character, as in `a=b#c`, which is read as `a=b`. Slipdock wrote such
+    /// lines before it quoted values. A `#` after a space starts a comment
+    /// and does not count.
+    pub fn client_cut_at_hash(&self, key: &str) -> bool {
+        self.get(CLIENT, key).is_some_and(|raw| {
+            let kept = without_end_comment(raw);
+            kept.len() < raw.len() && !kept.ends_with([' ', '\t'])
+        })
+    }
+
     /// Sets `key = value` in `[section]`. An existing line is changed in
     /// place; otherwise the line is added at the end of the section, and the
     /// section itself is added at the end of the file if it is missing.
@@ -659,6 +671,21 @@ dump-dir = ~/dumps
         assert_eq!(doc.client_get("password").as_deref(), Some("a=b"));
         let doc = Document::parse("[client]\npassword = \"x\\\"#y\" # note\n");
         assert_eq!(doc.client_get("password").as_deref(), Some("x\"#y"));
+    }
+
+    #[test]
+    fn a_value_cut_at_a_hash_is_told_from_a_comment() {
+        for (line, cut) in [
+            ("password = a=b#c", true),
+            ("password = #secret", true),
+            ("password = \"a=b#c\"", false),
+            ("password = s3cret # a note", false),
+            ("password = s3cret", false),
+        ] {
+            let doc = Document::parse(&format!("[client]\n{line}\n"));
+            assert_eq!(doc.client_cut_at_hash("password"), cut, "{line}");
+        }
+        assert!(!Document::parse("[client]\n").client_cut_at_hash("password"));
     }
 
     #[test]
