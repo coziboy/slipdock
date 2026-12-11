@@ -17,6 +17,7 @@
 //! that is shown to be pasted into a terminal later ("Show command").
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -204,13 +205,17 @@ pub fn temporary_defaults(doc: &crate::profile::Document) -> Result<Defaults> {
         context: "cannot write the temporary defaults file".into(),
         source,
     };
-    // tempfile creates the file with mode 0600 and a random name.
-    let file = tempfile::Builder::new()
+    // tempfile creates the file with mode 0600 and a random name. It is
+    // written through the handle tempfile opened, not opened again by its
+    // path, so the text goes into the very file that was created.
+    let mut file = tempfile::Builder::new()
         .prefix("slipdock-")
         .suffix(".cnf")
         .tempfile()
         .map_err(temp_error)?;
-    fs::write(file.path(), doc.to_text()).map_err(temp_error)?;
+    file.as_file_mut()
+        .write_all(doc.to_text().as_bytes())
+        .map_err(temp_error)?;
     let temp = file.into_temp_path();
     Ok(Defaults {
         path: temp.to_path_buf(),

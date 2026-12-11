@@ -132,12 +132,14 @@ pub fn load(ctx: &Context, args: LoadArgs, run: &RunOptions) -> Result<i32> {
     execute(&prepared, run, &interrupt)
 }
 
-/// Makes Ctrl-C (and a polite `kill`) set a flag instead of ending the
-/// process. Without this the process would die on the spot and leave the
-/// temporary defaults file behind.
+/// Makes Ctrl-C, Ctrl-\ (SIGQUIT), a polite `kill` and a closed terminal
+/// (SIGHUP) set a flag instead of ending the process. Without this the
+/// process would die on the spot and leave the temporary defaults file
+/// behind, with a keychain password in it.
 fn watch_for_interrupt() -> Result<Arc<AtomicBool>> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     let flag = Arc::new(AtomicBool::new(false));
-    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+    for signal in [SIGINT, SIGTERM, SIGHUP, SIGQUIT] {
         signal_hook::flag::register(signal, Arc::clone(&flag)).map_err(|source| Error::Io {
             context: "cannot watch for Ctrl-C".into(),
             source,
