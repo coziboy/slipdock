@@ -1,0 +1,48 @@
+# Checks every pull request and every push to main: formatting, clippy and
+# the tests of the whole workspace, on Apple Silicon, the platform the
+# release is built for.
+#
+# Caching: as in release.yml, the compiled dependencies are saved by runs on
+# main only, and a pull request reads them.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# A new push to a pull request stops the run of the push before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos:
+    runs-on: macos-latest # Apple Silicon
+    steps:
+      - uses: actions/checkout@v4
+
+      # rustup reads rust-toolchain.toml and fetches the pinned compiler,
+      # with rustfmt and clippy.
+      - name: Show the toolchain
+        run: rustup show
+
+      - name: Restore the compiled dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check the formatting
+        run: cargo fmt --check
+
+      - name: Run clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run the tests
+        run: cargo test
