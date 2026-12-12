@@ -53,6 +53,9 @@ impl Context {
             platform::current_os(),
             home.as_deref(),
         )?;
+        // Before anything else, so a copy left by an earlier run that was
+        // killed is not kept for longer than needed.
+        remove_stale_defaults();
         Ok(Context {
             settings: Settings::load(&config_dir)?,
             config_dir,
@@ -208,11 +211,23 @@ pub fn temporary_defaults(doc: &crate::profile::Document) -> Result<Defaults> {
     // tempfile creates the file with mode 0600 and a random name. It is
     // written through the handle tempfile opened, not opened again by its
     // path, so the text goes into the very file that was created.
+    // The name holds this process's id, so a later run can tell whether
+    // the owner is gone (see `remove_stale_defaults`).
     let mut file = tempfile::Builder::new()
-        .prefix("slipdock-")
+        .prefix(&format!("slipdock-{}-", std::process::id()))
         .suffix(".cnf")
         .tempfile()
         .map_err(temp_error)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file.as_file().metadata().map_err(temp_error)?;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            file.as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(temp_error)?;
+        }
+    }
     file.as_file_mut()
         .write_all(doc.to_text().as_bytes())
         .map_err(temp_error)?;
@@ -221,6 +236,103 @@ pub fn temporary_defaults(doc: &crate::profile::Document) -> Result<Defaults> {
         path: temp.to_path_buf(),
         _temp: Some(temp),
     })
+}
+
+/// How old a defaults file must be before it is removed when its name gives
+/// no process id to check.
+#[cfg(unix)]
+const STALE_UNKNOWN_OWNER: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+
+/// Removes the temporary defaults files that earlier runs left behind when
+/// they were killed (SIGKILL, a crash, a power loss). Errors are ignored:
+/// this only tidies up.
+pub fn remove_stale_defaults() {
+    #[cfg(unix)]
+    remove_stale_defaults_in(
+        &std::env::temp_dir(),
+        rustix::process::getuid().as_raw(),
+        std::time::SystemTime::now(),
+        STALE_UNKNOWN_OWNER,
+    );
+}
+
+/// Removes, in `dir`, the regular files named `slipdock-<pid>-<random>.cnf`
+/// that belong to `uid` and whose process no longer runs. A file without a
+/// usable pid (an older name, `slipdock-<random>.cnf`) is removed only when
+/// it was last changed more than `max_age` before `now`. Symbolic links and
+/// files of other users are left alone. Returns the removed paths.
+#[cfg(unix)]
+fn remove_stale_defaults_in(
+    dir: &Path,
+    uid: u32,
+    now: std::time::SystemTime,
+    max_age: std::time::Duration,
+) -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let mut removed = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return removed;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(middle) = name
+            .to_str()
+            .and_then(|n| n.strip_prefix("slipdock-"))
+            .and_then(|n| n.strip_suffix(".cnf"))
+        else {
+            continue;
+        };
+        if middle.is_empty()
+            || middle.len() > 40
+            || !middle
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            continue;
+        }
+        let path = entry.path();
+        // Does not follow a symbolic link.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.uid() != uid {
+            continue;
+        }
+        let stale = match defaults_owner(middle) {
+            Some(pid) => !process_alive(pid),
+            None => meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_some_and(|age| age > max_age),
+        };
+        // Removing a name never follows a link, should the file have been
+        // replaced by one since it was checked.
+        if stale && fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// The process id in the middle of a defaults file name (`<pid>-<random>`).
+#[cfg(unix)]
+fn defaults_owner(middle: &str) -> Option<rustix::process::Pid> {
+    let (pid, random) = middle.split_once('-')?;
+    if random.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rustix::process::Pid::from_raw(pid.parse().ok()?)
+}
+
+/// False only when no process has this id. A process of another user, or one
+/// that took over the id, counts as running: its file is kept.
+#[cfg(unix)]
+fn process_alive(pid: rustix::process::Pid) -> bool {
+    !matches!(
+        rustix::process::test_kill_process(pid),
+        Err(rustix::io::Errno::SRCH)
+    )
 }
 
 /// Summary rows that explain a temporary defaults file.
@@ -2166,5 +2278,125 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
         .unwrap()
         .to_string();
         assert!(error.contains("--log-level must be 0-3"), "{error}");
+    }
+
+    // --- Stale defaults files ------------------------------------------------
+
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    fn stale_sweep(dir: &Path) -> Vec<PathBuf> {
+        remove_stale_defaults_in(
+            dir,
+            rustix::process::getuid().as_raw(),
+            std::time::SystemTime::now(),
+            STALE_UNKNOWN_OWNER,
+        )
+    }
+
+    #[test]
+    fn removes_the_file_of_a_process_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir
+            .path()
+            .join(format!("slipdock-{}-AbC123.cnf", dead_pid()));
+        fs::write(&file, "[client]\npassword = secret\n").unwrap();
+        assert_eq!(stale_sweep(dir.path()), vec![file.clone()]);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn keeps_the_file_of_a_running_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir
+            .path()
+            .join(format!("slipdock-{}-AbC123.cnf", std::process::id()));
+        fs::write(&file, "").unwrap();
+        // pid 1 runs as another user: it counts as running too.
+        let other = dir.path().join("slipdock-1-AbC123.cnf");
+        fs::write(&other, "").unwrap();
+        assert!(stale_sweep(dir.path()).is_empty());
+        assert!(file.exists() && other.exists());
+    }
+
+    #[test]
+    fn does_not_follow_a_symbolic_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.txt");
+        fs::write(&target, "keep").unwrap();
+        let link = dir
+            .path()
+            .join(format!("slipdock-{}-AbC123.cnf", dead_pid()));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(stale_sweep(dir.path()).is_empty());
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn leaves_files_of_another_user_alone() {
+        // Files of another user cannot be made without root; the sweep is
+        // told it runs as another user instead.
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir
+            .path()
+            .join(format!("slipdock-{}-AbC123.cnf", dead_pid()));
+        fs::write(&file, "").unwrap();
+        let other_uid = rustix::process::getuid().as_raw().wrapping_add(1);
+        let removed = remove_stale_defaults_in(
+            dir.path(),
+            other_uid,
+            std::time::SystemTime::now(),
+            STALE_UNKNOWN_OWNER,
+        );
+        assert!(removed.is_empty());
+        assert!(file.exists());
+    }
+
+    #[test]
+    fn only_matches_its_own_names_and_waits_on_unknown_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let dead = dead_pid();
+        let others = [
+            format!("slipdock-{dead}-AbC123.cnf.bak"),
+            format!("xslipdock-{dead}-AbC123.cnf"),
+            format!("slipdock-{dead}-A.b.cnf"),
+            "slipdock-.cnf".to_string(),
+        ];
+        for name in &others {
+            fs::write(dir.path().join(name), "").unwrap();
+        }
+        // An older name without a pid: kept while young, removed when old.
+        let old_style = dir.path().join("slipdock-AbC123.cnf");
+        fs::write(&old_style, "").unwrap();
+        let uid = rustix::process::getuid().as_raw();
+        let now = std::time::SystemTime::now();
+        assert!(remove_stale_defaults_in(dir.path(), uid, now, STALE_UNKNOWN_OWNER).is_empty());
+        let later = now + STALE_UNKNOWN_OWNER + Duration::from_secs(60);
+        assert_eq!(
+            remove_stale_defaults_in(dir.path(), uid, later, STALE_UNKNOWN_OWNER),
+            vec![old_style]
+        );
+        for name in &others {
+            assert!(dir.path().join(name).exists(), "{name} is kept");
+        }
+    }
+
+    #[test]
+    fn the_defaults_file_names_its_process_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let doc = crate::profile::Document::parse("[client]\nhost = x\n");
+        let defaults = temporary_defaults(&doc).unwrap();
+        let name = defaults.path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(&format!("slipdock-{}-", std::process::id())),
+            "{name}"
+        );
+        let mode = fs::metadata(&defaults.path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 }
