@@ -11,6 +11,7 @@
 //! `std::sync::mpsc` channel; the only GPUI-specific part is this file.
 
 use std::path::PathBuf;
+use std::thread::JoinHandle;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
@@ -58,6 +59,8 @@ pub struct RunView {
     pub(crate) tool_output: Option<Entity<LogView>>,
     /// Kept until the run ends: it owns the temporary defaults file.
     prepared: Option<Prepared>,
+    watcher: Option<JoinHandle<()>>,
+    quit: Option<Subscription>,
     /// A task is cancelled when its handle is dropped, so the view keeps it.
     _events: Option<Task<()>>,
 }
@@ -78,12 +81,21 @@ impl RunView {
             report: None,
             tool_output: None,
             prepared: None,
+            watcher: None,
+            quit: None,
             _events: None,
         };
         match prepared.start() {
             Ok(running) => {
-                view.cancel = Some(running.cancel.clone());
+                view.cancel = Some(running.cancel);
                 view.prepared = Some(prepared);
+                view.watcher = Some(running.watcher);
+                view.quit = Some(cx.on_app_quit(|view, _| {
+                    // GPUI only polls quit futures for 200 ms. The tool's
+                    // existing cancellation grace period can take longer.
+                    view.stop();
+                    std::future::ready(())
+                }));
                 let mut events = running.events;
                 // `this` is a weak handle to the view: if the view is gone,
                 // `this.update` fails and the loop ends.
@@ -145,6 +157,8 @@ impl RunView {
             }
             Event::Finished(outcome) => {
                 // The same report the command line tool prints.
+                self.watcher = None;
+                self.quit = None;
                 let cancel = self.cancel.take().unwrap_or_default();
                 let finished = self
                     .prepared
@@ -171,12 +185,30 @@ impl RunView {
         cx.notify();
     }
 
+    fn stop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+        // The child can still read this file until it exits.
+        self.prepared = None;
+    }
+
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(cancel) = &self.cancel {
             cancel.cancel();
             self.cancelling = true;
             cx.notify();
         }
+    }
+}
+
+impl Drop for RunView {
+    fn drop(&mut self) {
+        // Closing the last window can release the view before app quit.
+        self.stop();
     }
 }
 

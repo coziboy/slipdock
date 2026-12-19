@@ -118,6 +118,8 @@ impl Cancel {
 pub struct Running {
     pub events: Receiver<Event>,
     pub cancel: Cancel,
+    /// Join after cancelling to wait for the child to be reaped and its log finalized.
+    pub watcher: thread::JoinHandle<()>,
 }
 
 /// Starts the tool.
@@ -163,7 +165,7 @@ pub fn start_with(
     let watch: Option<PathBuf> = watch.map(Path::to_path_buf);
     let log = log.to_path_buf();
 
-    thread::spawn(move || {
+    let watcher = thread::spawn(move || {
         let started = Instant::now();
         let mut signalled: Option<Instant> = None;
         let mut written = None;
@@ -248,7 +250,11 @@ pub fn start_with(
         }));
     });
 
-    Ok(Running { events, cancel })
+    Ok(Running {
+        events,
+        cancel,
+        watcher,
+    })
 }
 
 fn read_all(file: &mut File) -> String {

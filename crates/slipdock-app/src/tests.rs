@@ -6,12 +6,14 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowOptions};
-use slipdock_core::job::Context;
+use slipdock_core::job::{self, Context, DumpOptions, LoadOptions};
 use slipdock_core::secrets::MemoryStore;
 use slipdock_core::server::Table;
 use slipdock_core::settings::Settings;
@@ -19,6 +21,7 @@ use slipdock_core::tools::SearchDirs;
 
 use crate::dump_view::DumpView;
 use crate::load_view::LoadView;
+use crate::run_view::RunView;
 use crate::shell::{Screen, Shell};
 use crate::state::Core;
 
@@ -118,6 +121,94 @@ fn temp_root() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     (temp, root)
+}
+
+#[gpui_kit::test]
+fn desktop_quit_reaps_active_dump_and_load_and_removes_defaults(cx: &mut TestAppContext) {
+    let (_temp, root) = temp_root();
+    let context = sandbox(&root);
+    let bin = root.join("bin");
+    for tool in ["mydumper", "myloader"] {
+        fake_tool(
+            &bin,
+            tool,
+            r#"printf '%s\n' "$$" > "$SLIPDOCK_TEST_PID"
+exec /bin/sleep 30"#,
+        );
+    }
+
+    let dump = job::plan_dump(
+        &context,
+        DumpOptions {
+            profile: "example".into(),
+            database: "example_db".into(),
+            log_level: crate::state::LOG_LEVEL,
+            ..Default::default()
+        },
+        "20260102-000000",
+    )
+    .unwrap()
+    .prepare(&context)
+    .unwrap();
+    let load = job::plan_load(
+        &context,
+        LoadOptions {
+            profile: "example".into(),
+            dir: root.join("dumps/example_db__example__20260101-000000"),
+            log_level: crate::state::LOG_LEVEL,
+            ..Default::default()
+        },
+        "20260102-000000",
+    )
+    .unwrap()
+    .prepare(&context)
+    .unwrap();
+
+    let runs = [("dump", dump), ("load", load)].map(|(kind, mut prepared)| {
+        let defaults = prepared
+            .invocation
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--defaults-file")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .unwrap();
+        assert!(prepared.uses_temporary_defaults());
+        let pid_file = root.join(kind);
+        prepared.invocation.env.push((
+            "SLIPDOCK_TEST_PID".into(),
+            pid_file.to_str().unwrap().into(),
+        ));
+        let view = cx.new(|cx| RunView::start(prepared, Vec::new(), cx));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid.to_string();
+            }
+            assert!(Instant::now() < deadline, "{kind} never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(defaults.is_file());
+        (kind, view, pid, defaults)
+    });
+
+    cx.quit();
+
+    for (kind, _view, pid, defaults) in &runs {
+        let alive = Command::new("/bin/kill")
+            .args(["-0", pid])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        if alive {
+            let _ = Command::new("/bin/kill").args(["-KILL", pid]).output();
+        }
+        assert!(!alive, "{kind} was still running after quit");
+        assert!(!defaults.exists(), "{kind} defaults file survived quit");
+    }
 }
 
 #[gpui_kit::test]
