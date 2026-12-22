@@ -20,6 +20,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use crate::command::{self, Invocation};
 use crate::profile::{PasswordStore, Profile};
@@ -218,16 +219,7 @@ pub fn temporary_defaults(doc: &crate::profile::Document) -> Result<Defaults> {
         .suffix(".cnf")
         .tempfile()
         .map_err(temp_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = file.as_file().metadata().map_err(temp_error)?;
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            file.as_file()
-                .set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(temp_error)?;
-        }
-    }
+    platform::make_file_private(file.as_file()).map_err(temp_error)?;
     file.as_file_mut()
         .write_all(doc.to_text().as_bytes())
         .map_err(temp_error)?;
@@ -240,35 +232,45 @@ pub fn temporary_defaults(doc: &crate::profile::Document) -> Result<Defaults> {
 
 /// How old a defaults file must be before it is removed when its name gives
 /// no process id to check.
-#[cfg(unix)]
-const STALE_UNKNOWN_OWNER: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+const STALE_UNKNOWN_OWNER: Duration = Duration::from_secs(7 * 24 * 3600);
+
+/// How long before the boot time a file must have been changed to count as
+/// older than the boot. Covers rounding and small corrections of the clock.
+const BOOT_MARGIN: Duration = Duration::from_secs(60);
 
 /// Removes the temporary defaults files that earlier runs left behind when
 /// they were killed (SIGKILL, a crash, a power loss). Errors are ignored:
-/// this only tidies up.
+/// this only tidies up. On a system without Unix user ids it removes nothing.
 pub fn remove_stale_defaults() {
-    #[cfg(unix)]
+    let Some(uid) = platform::current_uid() else {
+        return;
+    };
     remove_stale_defaults_in(
         &std::env::temp_dir(),
-        rustix::process::getuid().as_raw(),
-        std::time::SystemTime::now(),
+        uid,
+        SystemTime::now(),
         STALE_UNKNOWN_OWNER,
+        platform::boot_time(),
     );
 }
 
 /// Removes, in `dir`, the regular files named `slipdock-<pid>-<random>.cnf`
-/// that belong to `uid` and whose process no longer runs. A file without a
-/// usable pid (an older name, `slipdock-<random>.cnf`) is removed only when
-/// it was last changed more than `max_age` before `now`. Symbolic links and
-/// files of other users are left alone. Returns the removed paths.
-#[cfg(unix)]
+/// that belong to `uid` and whose process no longer runs. When a process does
+/// have that id, the file is still removed if it was last changed before
+/// `boot` and that process is not Slipdock: the id was given out again after
+/// a restart. Without a `boot` time such a file is kept.
+///
+/// A file without a usable pid (an older name, `slipdock-<random>.cnf`) is
+/// removed only when it was last changed more than `max_age` before `now`.
+/// Symbolic links and files of other users are left alone. Returns the
+/// removed paths.
 fn remove_stale_defaults_in(
     dir: &Path,
     uid: u32,
-    now: std::time::SystemTime,
-    max_age: std::time::Duration,
+    now: SystemTime,
+    max_age: Duration,
+    boot: Option<SystemTime>,
 ) -> Vec<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
     let mut removed = Vec::new();
     let Ok(entries) = fs::read_dir(dir) else {
         return removed;
@@ -295,16 +297,18 @@ fn remove_stale_defaults_in(
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
         };
-        if !meta.file_type().is_file() || meta.uid() != uid {
+        if !meta.file_type().is_file() || !platform::is_owned_by(&meta, uid) {
             continue;
         }
         let stale = match defaults_owner(middle) {
-            Some(pid) => !process_alive(pid),
-            None => meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .is_some_and(|age| age > max_age),
+            // The name is checked as well because the boot time is an
+            // estimate: after a large clock change, the file of a Slipdock
+            // that is still running can seem older than the boot.
+            Some(pid) => {
+                !platform::process_alive(pid)
+                    || (changed_before(&meta, boot, BOOT_MARGIN) && !platform::may_be_slipdock(pid))
+            }
+            None => changed_before(&meta, Some(now), max_age),
         };
         // Removing a name never follows a link, should the file have been
         // replaced by one since it was checked.
@@ -315,24 +319,23 @@ fn remove_stale_defaults_in(
     removed
 }
 
+/// Whether the file was last changed more than `margin` before `time`. False
+/// when either time is not known.
+fn changed_before(meta: &fs::Metadata, time: Option<SystemTime>, margin: Duration) -> bool {
+    time.zip(meta.modified().ok())
+        .and_then(|(time, modified)| time.duration_since(modified).ok())
+        .is_some_and(|age| age > margin)
+}
+
 /// The process id in the middle of a defaults file name (`<pid>-<random>`).
-#[cfg(unix)]
-fn defaults_owner(middle: &str) -> Option<rustix::process::Pid> {
+fn defaults_owner(middle: &str) -> Option<u32> {
     let (pid, random) = middle.split_once('-')?;
     if random.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    rustix::process::Pid::from_raw(pid.parse().ok()?)
-}
-
-/// False only when no process has this id. A process of another user, or one
-/// that took over the id, counts as running: its file is kept.
-#[cfg(unix)]
-fn process_alive(pid: rustix::process::Pid) -> bool {
-    !matches!(
-        rustix::process::test_kill_process(pid),
-        Err(rustix::io::Errno::SRCH)
-    )
+    // Process ids are positive and fit in an i32.
+    let pid: i32 = pid.parse().ok()?;
+    u32::try_from(pid).ok().filter(|pid| *pid != 0)
 }
 
 /// Summary rows that explain a temporary defaults file.
@@ -1185,7 +1188,6 @@ mod tests {
     use super::testing::*;
     use super::*;
     use crate::run::Event;
-    use std::time::Duration;
 
     const TS: &str = "20260102-030405";
     const PROFILE: &str = "\
@@ -2292,9 +2294,10 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
     fn stale_sweep(dir: &Path) -> Vec<PathBuf> {
         remove_stale_defaults_in(
             dir,
-            rustix::process::getuid().as_raw(),
-            std::time::SystemTime::now(),
+            platform::current_uid().unwrap(),
+            SystemTime::now(),
             STALE_UNKNOWN_OWNER,
+            None,
         )
     }
 
@@ -2324,6 +2327,57 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
     }
 
     #[test]
+    fn a_running_process_does_not_keep_a_file_from_before_the_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let boot = now - Duration::from_secs(3600);
+        let file = |pid: u32, random: &str, changed: SystemTime| {
+            let path = dir.path().join(format!("slipdock-{pid}-{random}.cnf"));
+            let file = fs::File::create(&path).unwrap();
+            file.set_modified(changed).unwrap();
+            path
+        };
+        let hour_before = boot - Duration::from_secs(3600);
+        // pid 1 always runs and is not Slipdock.
+        let old = file(1, "Old", hour_before);
+        let kept = [
+            file(1, "Newer", now),
+            file(1, "InMargin", boot - BOOT_MARGIN / 2),
+            // This test program counts as a Slipdock that is still running:
+            // its file only seems old, as after a clock change.
+            file(std::process::id(), "Mine", hour_before),
+        ];
+        let sweep = |boot| {
+            let uid = platform::current_uid().unwrap();
+            remove_stale_defaults_in(dir.path(), uid, now, STALE_UNKNOWN_OWNER, boot)
+        };
+
+        assert!(sweep(None).is_empty(), "unknown boot time");
+        assert_eq!(sweep(Some(boot)), vec![old]);
+        for path in &kept {
+            assert!(path.exists(), "{} is kept", path.display());
+        }
+    }
+
+    #[test]
+    fn reads_the_owner_from_a_file_name() {
+        let cases = [
+            ("123-AbC123", Some(123)),
+            ("2147483647-x", Some(i32::MAX as u32)),
+            ("0-x", None),
+            ("2147483648-x", None),
+            ("99999999999-x", None),
+            ("-x", None),
+            ("123-", None),
+            ("123", None),
+            ("12a-x", None),
+        ];
+        for (middle, owner) in cases {
+            assert_eq!(defaults_owner(middle), owner, "{middle:?}");
+        }
+    }
+
+    #[test]
     fn does_not_follow_a_symbolic_link() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target.txt");
@@ -2346,12 +2400,13 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
             .path()
             .join(format!("slipdock-{}-AbC123.cnf", dead_pid()));
         fs::write(&file, "").unwrap();
-        let other_uid = rustix::process::getuid().as_raw().wrapping_add(1);
+        let other_uid = platform::current_uid().unwrap().wrapping_add(1);
         let removed = remove_stale_defaults_in(
             dir.path(),
             other_uid,
-            std::time::SystemTime::now(),
+            SystemTime::now(),
             STALE_UNKNOWN_OWNER,
+            None,
         );
         assert!(removed.is_empty());
         assert!(file.exists());
@@ -2373,12 +2428,14 @@ mkdir -p "$out" && echo done > "$out/metadata""#,
         // An older name without a pid: kept while young, removed when old.
         let old_style = dir.path().join("slipdock-AbC123.cnf");
         fs::write(&old_style, "").unwrap();
-        let uid = rustix::process::getuid().as_raw();
-        let now = std::time::SystemTime::now();
-        assert!(remove_stale_defaults_in(dir.path(), uid, now, STALE_UNKNOWN_OWNER).is_empty());
+        let uid = platform::current_uid().unwrap();
+        let now = SystemTime::now();
+        assert!(
+            remove_stale_defaults_in(dir.path(), uid, now, STALE_UNKNOWN_OWNER, None).is_empty()
+        );
         let later = now + STALE_UNKNOWN_OWNER + Duration::from_secs(60);
         assert_eq!(
-            remove_stale_defaults_in(dir.path(), uid, later, STALE_UNKNOWN_OWNER),
+            remove_stale_defaults_in(dir.path(), uid, later, STALE_UNKNOWN_OWNER, None),
             vec![old_style]
         );
         for name in &others {

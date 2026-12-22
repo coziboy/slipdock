@@ -13,6 +13,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::{Error, Result};
 
@@ -141,6 +142,48 @@ fn set_mode(_path: &Path, _mode: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Makes an open file private to its owner (mode 0600) when it is not yet.
+/// Works on the handle, not on a path, so it cannot reach another file that
+/// was put in its place. Does nothing where files have no such mode.
+#[cfg(unix)]
+pub fn make_file_private(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn make_file_private(_file: &fs::File) -> io::Result<()> {
+    Ok(())
+}
+
+/// The id of the user this process runs as. `None` where users have no such
+/// id; the sweep of stale defaults files (see `job`) then removes nothing.
+#[cfg(unix)]
+pub fn current_uid() -> Option<u32> {
+    Some(rustix::process::getuid().as_raw())
+}
+
+#[cfg(not(unix))]
+pub fn current_uid() -> Option<u32> {
+    None
+}
+
+/// Whether the file belongs to the user `uid`. Always false where files have
+/// no owner id, so the sweep of stale defaults files removes nothing there.
+#[cfg(unix)]
+pub fn is_owned_by(meta: &fs::Metadata, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == uid
+}
+
+#[cfg(not(unix))]
+pub fn is_owned_by(_meta: &fs::Metadata, _uid: u32) -> bool {
+    false
+}
+
 // --- Processes -------------------------------------------------------------
 
 /// Asks a running process to stop (SIGTERM). mydumper and myloader finish the
@@ -161,6 +204,86 @@ pub fn terminate(_pid: u32) -> io::Result<()> {
         io::ErrorKind::Unsupported,
         "stopping a tool is not supported on this system",
     ))
+}
+
+/// False only when no process has this id. A process of another user, or one
+/// that took over the id, counts as running. Always true where this cannot be
+/// checked, so the sweep of stale defaults files removes nothing there.
+///
+/// Limit: this only sees processes in its own PID namespace. A container and
+/// its host that share a temp folder and a uid can misjudge each other's
+/// files: a running owner on the other side can look gone.
+#[cfg(unix)]
+pub fn process_alive(pid: u32) -> bool {
+    use rustix::process::{Pid, test_kill_process};
+    // An id outside the valid range belongs to no process.
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    !matches!(test_kill_process(pid), Err(rustix::io::Errno::SRCH))
+}
+
+#[cfg(not(unix))]
+pub fn process_alive(_pid: u32) -> bool {
+    true
+}
+
+/// Whether the running process `pid` may be Slipdock (the command line tool
+/// or the app), judged by the name of its program. True when the name cannot
+/// be read, so a caller that removes files stays on the safe side.
+pub fn may_be_slipdock(pid: u32) -> bool {
+    process_name(pid).is_none_or(|name| name.to_ascii_lowercase().starts_with("slipdock"))
+}
+
+#[cfg(target_os = "linux")]
+fn process_name(pid: u32) -> Option<String> {
+    let name = fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// macOS has no `/proc`, so this asks `ps`, which prints the program's path.
+#[cfg(target_os = "macos")]
+fn process_name(pid: u32) -> Option<String> {
+    let mut ps = std::process::Command::new("/bin/ps");
+    ps.args(["-o", "comm=", "-p", &pid.to_string()]);
+    let out = crate::exec::capture(&mut ps, std::time::Duration::from_secs(2)).ok()?;
+    if !out.success() {
+        return None;
+    }
+    let name = Path::new(out.stdout.trim()).file_name()?;
+    Some(name.to_string_lossy().into_owned())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_name(_pid: u32) -> Option<String> {
+    None
+}
+
+/// When this system was started, by the clock as it is set now. `None` when
+/// it cannot be read, and on systems other than macOS and Linux (WSL counts
+/// as Linux).
+///
+/// An estimate: the time now minus the time since the start. It moves when
+/// the clock is set, and on a virtual machine (WSL) it can jump ahead by the
+/// time the host was asleep. So a file that seems older than the start may
+/// still have been written after it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn boot_time() -> Option<SystemTime> {
+    use rustix::time::{ClockId, clock_gettime};
+    // Both clocks also count the time the system was asleep. On Linux,
+    // CLOCK_MONOTONIC does not.
+    #[cfg(target_os = "linux")]
+    const SINCE_BOOT: ClockId = ClockId::Boottime;
+    #[cfg(target_os = "macos")]
+    const SINCE_BOOT: ClockId = ClockId::Monotonic;
+    let since_boot = std::time::Duration::try_from(clock_gettime(SINCE_BOOT)).ok()?;
+    SystemTime::now().checked_sub(since_boot)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn boot_time() -> Option<SystemTime> {
+    None
 }
 
 /// True for a regular file that may be run.
@@ -372,5 +495,41 @@ mod tests {
         terminate(child.id()).unwrap();
         let status = child.wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_process_is_alive_until_it_has_been_waited_for() {
+        assert!(process_alive(std::process::id()));
+        // pid 1 runs as another user: it counts as running too.
+        assert!(process_alive(1));
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        assert!(!process_alive(child.id()));
+        assert!(!process_alive(0));
+        assert!(!process_alive(u32::MAX));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn slipdock_is_known_by_its_program_name() {
+        // The test program is called slipdock_core-<hash>.
+        assert!(may_be_slipdock(std::process::id()));
+        assert!(!may_be_slipdock(1));
+        // No such process, so no name: stay on the safe side.
+        assert!(may_be_slipdock(u32::MAX));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn the_boot_time_is_in_the_past_and_stays_the_same() {
+        let first = boot_time().unwrap();
+        assert!(first < SystemTime::now());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let second = boot_time().unwrap();
+        let moved = second
+            .duration_since(first)
+            .unwrap_or_else(|error| error.duration());
+        assert!(moved < std::time::Duration::from_millis(40), "{moved:?}");
     }
 }
