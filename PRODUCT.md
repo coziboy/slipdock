@@ -96,7 +96,8 @@ meet this:
 - A rule goes in `slipdock-core`, and text for the user is built there as
   data in the `report` module. A front end draws a report; it does not write
   one.
-- Closing the app while a tool runs does not stop the tool (a known limit).
+- Quitting the app or closing its window cancels active runs and waits for them
+  to end.
 
 **Terms:** profile, dump, load, dump folder, load guard, tools, dry run.
 

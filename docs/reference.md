@@ -85,8 +85,8 @@ Cancel button; the report at the end is the same text the command line prints.
 The log box follows the newest line. Scrolled back, it stays where you read,
 and **Follow** returns to the end.
 
-Known limit: closing the app while a tool runs does not stop the tool. Use
-Cancel first.
+Quitting the app or closing its window while a tool runs cancels the run, and
+the app waits for the tool to stop.
 
 On macOS, `slipdock app` looks for `slipdock-app` beside `slipdock` and on
 `PATH`. It does not look in `/Applications`, so start an installed
