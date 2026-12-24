@@ -119,6 +119,10 @@ pub struct Running {
     pub events: Receiver<Event>,
     pub cancel: Cancel,
     /// Join after cancelling to wait for the child to be reaped and its log finalized.
+    ///
+    /// The caller may join without reading `events`, so the watcher must never
+    /// block on their consumer. The channel is unbounded for that reason: with
+    /// a bounded one, a blocking send could deadlock the join.
     pub watcher: thread::JoinHandle<()>,
 }
 

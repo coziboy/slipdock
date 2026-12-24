@@ -10,7 +10,10 @@
 //! The core is not async at all. It sends events over a plain
 //! `std::sync::mpsc` channel; the only GPUI-specific part is this file.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::thread::JoinHandle;
 
 use gpui_kit::TestSupportExt as _;
@@ -34,7 +37,27 @@ use crate::widgets;
 /// this between two reads, so the log box gets every line.
 const READ_BYTES: u64 = 1024 * 1024;
 
+/// The cancel switches of the runs in progress, by the view that shows each.
+/// Stopping one view for good signals all of them before it waits for its
+/// own, so tools that are slow to stop are waited for together, not in turn.
+#[derive(Clone, Default)]
+struct ActiveRuns(Rc<RefCell<HashMap<EntityId, Cancel>>>);
+
+impl Global for ActiveRuns {}
+
+impl ActiveRuns {
+    fn cancel_all(&self) {
+        for cancel in self.0.borrow().values() {
+            cancel.cancel();
+        }
+    }
+}
+
 pub struct RunView {
+    id: EntityId,
+    /// Shared by all run views. Each keeps a handle, because `Drop` has no
+    /// `App` to read a global from.
+    active: ActiveRuns,
     label: SharedString,
     summary: Vec<Line>,
     log: PathBuf,
@@ -68,6 +91,8 @@ pub struct RunView {
 impl RunView {
     pub fn start(prepared: Prepared, summary: Vec<Line>, cx: &mut Context<Self>) -> Self {
         let mut view = RunView {
+            id: cx.entity_id(),
+            active: cx.default_global::<ActiveRuns>().clone(),
             label: prepared.label.clone().into(),
             summary,
             log: prepared.log.clone(),
@@ -87,6 +112,10 @@ impl RunView {
         };
         match prepared.start() {
             Ok(running) => {
+                view.active
+                    .0
+                    .borrow_mut()
+                    .insert(view.id, running.cancel.clone());
                 view.cancel = Some(running.cancel);
                 view.prepared = Some(prepared);
                 view.watcher = Some(running.watcher);
@@ -159,6 +188,7 @@ impl RunView {
                 // The same report the command line tool prints.
                 self.watcher = None;
                 self.quit = None;
+                self.active.0.borrow_mut().remove(&self.id);
                 let cancel = self.cancel.take().unwrap_or_default();
                 let finished = self
                     .prepared
@@ -185,15 +215,19 @@ impl RunView {
         cx.notify();
     }
 
+    /// Cancels the run and waits for it to end. Only for quitting and closing
+    /// the window: it signals the other active runs too.
     fn stop(&mut self) {
-        if let Some(cancel) = self.cancel.take() {
-            cancel.cancel();
+        // A view with no run must not end the runs of others.
+        if self.cancel.take().is_some() {
+            self.active.cancel_all();
         }
         if let Some(watcher) = self.watcher.take() {
             let _ = watcher.join();
         }
         // The child can still read this file until it exits.
         self.prepared = None;
+        self.active.0.borrow_mut().remove(&self.id);
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
@@ -208,6 +242,9 @@ impl RunView {
 impl Drop for RunView {
     fn drop(&mut self) {
         // Closing the last window can release the view before app quit.
+        // This joins on the UI thread, and `stop` cancels every run. Both are
+        // fine while the app has one window and "Back" shows only after a run
+        // has finished, so no view with an active run is released otherwise.
         self.stop();
     }
 }
