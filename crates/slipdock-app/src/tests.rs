@@ -6,12 +6,14 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext, WindowOptions};
-use slipdock_core::job::Context;
+use slipdock_core::job::{self, Context, DumpOptions, LoadOptions};
 use slipdock_core::secrets::MemoryStore;
 use slipdock_core::server::Table;
 use slipdock_core::settings::Settings;
@@ -19,6 +21,7 @@ use slipdock_core::tools::SearchDirs;
 
 use crate::dump_view::DumpView;
 use crate::load_view::LoadView;
+use crate::run_view::RunView;
 use crate::shell::{Screen, Shell};
 use crate::state::Core;
 
@@ -118,6 +121,180 @@ fn temp_root() -> (tempfile::TempDir, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     (temp, root)
+}
+
+/// A run started with a fake tool that is still going.
+struct ActiveRun {
+    kind: &'static str,
+    view: Entity<RunView>,
+    pid: String,
+    defaults: PathBuf,
+}
+
+/// How long a tool of `SLOW_TO_STOP` takes to exit after SIGTERM.
+const STOP_DELAY: Duration = Duration::from_secs(3);
+
+const RUNS_UNTIL_KILLED: &str = r#"printf '%s\n' "$$" > "$SLIPDOCK_TEST_PID"
+exec /bin/sleep 30"#;
+
+const SLOW_TO_STOP: &str = r#"trap 'kill "$child"; /bin/sleep 3; exit 1' TERM
+/bin/sleep 30 &
+child=$!
+printf '%s\n' "$$" > "$SLIPDOCK_TEST_PID"
+wait "$child""#;
+
+fn prepared_dump(context: &Context) -> job::Prepared {
+    job::plan_dump(
+        context,
+        DumpOptions {
+            profile: "example".into(),
+            database: "example_db".into(),
+            log_level: crate::state::LOG_LEVEL,
+            ..Default::default()
+        },
+        "20260102-000000",
+    )
+    .unwrap()
+    .prepare(context)
+    .unwrap()
+}
+
+/// Starts a dump and a load whose tools run `body`, and waits for both.
+fn start_dump_and_load(cx: &mut TestAppContext, root: &Path, body: &str) -> [ActiveRun; 2] {
+    let context = sandbox(root);
+    for tool in ["mydumper", "myloader"] {
+        fake_tool(&root.join("bin"), tool, body);
+    }
+
+    let dump = prepared_dump(&context);
+    let load = job::plan_load(
+        &context,
+        LoadOptions {
+            profile: "example".into(),
+            dir: root.join("dumps/example_db__example__20260101-000000"),
+            log_level: crate::state::LOG_LEVEL,
+            ..Default::default()
+        },
+        "20260102-000000",
+    )
+    .unwrap()
+    .prepare(&context)
+    .unwrap();
+
+    [("dump", dump), ("load", load)].map(|(kind, mut prepared)| {
+        let defaults = prepared
+            .invocation
+            .args
+            .windows(2)
+            .find(|pair| pair[0] == "--defaults-file")
+            .map(|pair| PathBuf::from(&pair[1]))
+            .unwrap();
+        assert!(prepared.uses_temporary_defaults());
+        let pid_file = root.join(kind);
+        prepared.invocation.env.push((
+            "SLIPDOCK_TEST_PID".into(),
+            pid_file.to_str().unwrap().into(),
+        ));
+        let view = cx.new(|cx| RunView::start(prepared, Vec::new(), cx));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(text) = fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                break pid.to_string();
+            }
+            assert!(Instant::now() < deadline, "{kind} never started");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(defaults.is_file());
+        ActiveRun {
+            kind,
+            view,
+            pid,
+            defaults,
+        }
+    })
+}
+
+fn is_alive(pid: &str) -> bool {
+    Command::new("/bin/kill")
+        .args(["-0", pid])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+fn assert_stopped(kind: &str, pid: &str, defaults: &Path) {
+    let alive = is_alive(pid);
+    if alive {
+        let _ = Command::new("/bin/kill").args(["-KILL", pid]).output();
+    }
+    assert!(!alive, "{kind} was still running");
+    assert!(!defaults.exists(), "{kind} defaults file survived");
+}
+
+#[gpui_kit::test]
+fn desktop_quit_reaps_active_dump_and_load_and_removes_defaults(cx: &mut TestAppContext) {
+    let (_temp, root) = temp_root();
+    let runs = start_dump_and_load(cx, &root, RUNS_UNTIL_KILLED);
+
+    cx.quit();
+
+    for run in &runs {
+        assert_stopped(run.kind, &run.pid, &run.defaults);
+    }
+}
+
+#[gpui_kit::test]
+fn desktop_quit_waits_for_slow_tools_together(cx: &mut TestAppContext) {
+    let (_temp, root) = temp_root();
+    let runs = start_dump_and_load(cx, &root, SLOW_TO_STOP);
+
+    let started = Instant::now();
+    cx.quit();
+    let took = started.elapsed();
+
+    for run in &runs {
+        assert_stopped(run.kind, &run.pid, &run.defaults);
+    }
+    assert!(took >= STOP_DELAY, "the tools were not slow: {took:?}");
+    assert!(took < STOP_DELAY * 2, "one tool after the other: {took:?}");
+}
+
+/// Closing the last window releases the views, with no quit callback first.
+#[gpui_kit::test]
+fn releasing_run_views_stops_their_tools_together(cx: &mut TestAppContext) {
+    let (_temp, root) = temp_root();
+    let runs = start_dump_and_load(cx, &root, SLOW_TO_STOP);
+
+    // A view whose run never started must leave the others alone.
+    let mut broken = prepared_dump(&sandbox(&root.join("broken")));
+    broken.invocation.program = root.join("no-such-tool");
+    let idle = cx.new(|cx| RunView::start(broken, Vec::new(), cx));
+    drop(idle);
+    cx.update(|_| {});
+    // Long enough for a watcher to see a cancel and the tool to exit.
+    std::thread::sleep(STOP_DELAY + Duration::from_secs(1));
+    for run in &runs {
+        assert!(is_alive(&run.pid), "{} was stopped", run.kind);
+    }
+
+    let (views, runs): (Vec<_>, Vec<_>) = runs
+        .into_iter()
+        .map(|run| (run.view, (run.kind, run.pid, run.defaults)))
+        .unzip();
+    let started = Instant::now();
+    drop(views);
+    cx.update(|_| {});
+    let took = started.elapsed();
+
+    for (kind, pid, defaults) in &runs {
+        assert_stopped(kind, pid, defaults);
+    }
+    assert!(took >= STOP_DELAY, "the tools were not slow: {took:?}");
+    assert!(took < STOP_DELAY * 2, "one tool after the other: {took:?}");
 }
 
 #[gpui_kit::test]
